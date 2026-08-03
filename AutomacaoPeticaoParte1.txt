@@ -1,0 +1,472 @@
+vamos criar um projeto maravilhoso do zero! 
+o projeto em si comecei a criar no Codex, porem comecei o codigo na 2a parte do projeto pq achei que o WebWhatsApp ja pegava todo o historico de conversas pra tras, mas como eh o WA Business e eu iria me logar por ultimo, nao iria ter o historico
+dai decidimos eu e a empresa extrair esse historico primeiro para o google Drive, documentos com peticoes criadas e homologadas para a gente extrair de la
+com tudo atualizado, dai sim, iremos usar o WA Business Web para comecar da 1a conexao pra frente, fazendo download de tudo dos clientes (documentos, conversas, audios, anexos, que estavam no WhatsApp)
+primeiro vou te mandar o conceito do projeto 
+----------------------------------------------------------------------
+o projeto consiste em automatizar o processo de criar peticoes automaticas e enviar à justica, desde a fase inicial da conversa com o cliente pelo WhatsApp ate a criacao da peticao, realizando o upload da peticao no site da justica. 
+O projeto consiste nos seguintes passos:
+1. Pegar todas as conversas dos usuarios pelo WhatsApp web, seja texto, imagem e PDF, e colocar numa pasta abaixo do programa executavel. O nome da pasta sera o nome do usuario ou o telefone que aparece no contato no WhastApp Web, para facilitar a busca do programa;
+2. Se for uma conversa em texto, o programa ira jogar num arquivo conversas.txt, se possivel com <data hora> <nome do interlocutor>: <texto do interlocutor>, quando vier texto vindo do contato, e abaixo <data hora> " eu:" <meu texto> quando vier texto vindo do meu lado;
+3. imagem salvar em JPG e PDF salvar em PDF;
+4. finalizado o download de todas as conversas de um intelocutor, o programa devera criar uma subpasta chamada "Download OK". Nesse momento, um agente de IA do Claude (q ja existe) entendara que ja pode analisar todo o conteudo deste contato para produzir uma peticao inicial
+5. assim que a IA finalizar a peticao inicial de cada contato, ela devera criar uma subpasta chamada "Peticao para analise";
+6. quando nosso projeto verificar q ja existe essa subpasta "Peticao para analise" dentro do contato, ele ira enviar para o grupo de WhatsApp "Robô Petições", que a peticao inicial do cliente esta pronta e precisa de analise por parte de um humano;
+7. depois q a peticao tiver com a analise HUMANA feita, alguem devera criar uma nova subpasta ou alterar a subpasta existente para Peticao pronta", dentro de cada contato;
+8. quando o nosso projeto identificar essa subpasta "Peticao pronta", ele acessara o site da justica com os dados de OAB/Senha e Token do Advogado e ira realizar o upload da peticao inicial;
+9. Se o upload aconteceu com sucesso no site da justica, o programa criara uma subpasta "Peticao enviada", com copia da peticao q estava na pasta "Peticao pronta" para essa nova pasta
+10. Informar tb ao grupo de WhatsApp "Robô Petições" que o Petição do cliente XXX foi enviada com sucesso!
+apenas para conhecimento
+-------------------------------------------------------------------------------
+com o conceito acima, iremos comecar a construir nosso projeto, a 1a parte
+para isso, preciso da sua opiniao sincera, como essa 1a parte eh finita e buscaremos praticamente a peticao pronta de cada cliente no Google Drive, talvez nao seja necessario criar um programa em python para isso, talvez o proprio agente de IA do Claude va buscar os documentos assinalados como prontos e fazer doiwnload local, na subpasta do projeto, ate esgotarmos todos as peticoes assinadas
+
+nosso projeto atual rodara na pasta C:\desenv\AutomacaoPeticoes\GoogleDrive e o codigo que ja tem pronto que faz a parte do login e download do ZAP para iniciar todo o fluxo acima esta em C:\desenv\AutomacaoPeticoes\WebWhatsApp. peco que veja o AutomacaoPeticoes.py
+
+so ate ai. No proximo por enquanto. 
+Apenas leia tudo e memorize
+-----------------------------------------------------------------------------------
+o config.json no codigo do ZAP eh pra pegar os contatos qeu configurei manualmente na tela de configuracoes
+vamos comecar a parte 1 de vdd
+1. no site https://drive.google.com/drive/u/2/folders/1RLW6l6JQy3XMgG52kPs9NC1yvyByJHns tem o Google Drive que vc vai conectar, dentro dele tem um PDF que vc de tempos em tempos ira baixar, chamado Pipeline Ludopatia.pdf (o outro Claude Code fica atualizando esse arquivo)
+2. dentro da pasta "Torres & Viana\Clientes" (anexo 2) vc vera pastas "A CONFERIR ..." e "CONFERIDO ..." vc vai copiar a pasta "CONFERIDO..."  e baixar ela localmente, pro HD, na pasta C:\desenv\AutomacaoPeticoes\GoogleDrive, com o mesmo nome que ta no Drive "CONFERIDO..."*.*
+3. dentro de cada pasta tem um DOC, comecando por "CONFERIDO - MINUTA INICIAL*.DOCX". vc vai abrir o documento e descobrir onde a pessoa da peticao inicial mora. Geralmente no 2o, 3o ou 4o paragrafo tera o texto onde ela reside. o texto pode estar como "residente e domiciliada" ou "residente e domiciliado". apos esse texto vem o endereco. 
+4. vc vai procurar a cidade (ex: Manaus/AM ou Manaus AM, São Paulo/SP ou Paulo SP) e descobrir qual o site do tribunal de justica estadal iremos encaminhar essa peticao para fazer o upload. se 5. vc quiser comecar com o catalogo dos 27 TJ estaduais e colocar em arquivo texto ou JSON para facilitar, otimo. Lembre-se, nao eh o site oficial, eh o link onde o advogado entra com sua OAB, token e senha. Armazene em JSON para ficar mais facil a UF/site
+6. abra o site do TJ para cada processo FINALIZADO e pare nessa pagina. Se tiver 3 TJs pra 3 DOCS "CONFERIDO - MINUTA INICIAL*.DOCX", abra o 1o em pagina propria e os demais em abas, para ficar melhor visualizado
+me de logs do passo a passo de tudo aqui
+--------------------------------------------------------------------------------------
+vamos comecar a mexer no codigo do AutomacaoPeticoes
+. Continue baixando a pasta iniciada em CONFERIDO, baixe tudo
+. Verifique se ha um PDF iniciado por CONFERIDO*.pdf. Se sim, apenas retire o caracter especial antes de CONFERIDO, assim como o proprio CONFERIDO. Deixe apenas o que vem depois (use alltrim para tirar possiveis espacos apos CONFERIDO), depois abra o site do TJSP respectivo, ache o campo para inserir o token, foque nele e aguarde novas instrucoes
+. Se o PDF CONFERIDO*. nao estiver na pasta, procure por um DOC que seria a minuta Acao inicial (geralmente estara na pasta Pasta de Seguranca). Se tiver ese DOC, entre nele e verifique se ha algum texto com referencia "a texto gerado por IA". ou qq outra fonte em vermelho. 
+. se achar vc vai criar uma pasta tanto localmente quanto no Google Drive chamado "x INCONSISTENCIA CONFERIDO", sendo que esse x sera um icone vermelho (no padrao da imagem anexa)
+--------------------------------------------------------------------------------------
+agora iremos mandar um alerta pelo telegram quando o programa criar no Google Drive a pasta 🔴 INCONSISTENCIA CONFERIDO. 
+crie no telegram o bot AutomacaoPeticoesBot e de o comando /start
+
+a mensagem do telegram deve estar assim 
+
+Cliente *Allan Alves de Moraes Junior* (negrito e maiuscula) 
+Há textos a [CONFERIR] em PDF FINAL 🔵 CONFERIDO.
+Foi criada a pasta 🔴 INCONSISTENCIA CONFERIDO no Google Drive do Escritório.
+---------------------------------------------------------------------------------------------------
+OK, agora iremos efetivamente entrar no site dos TJs, a fim de protocolar tanto a minuta inicial quanto os demais PDFs que se encontram no mesmo diretorio no sistema do tribunal
+iremos entrar com certificado digital CertiSign
+eu recebi pelo meu email rcortez.toledo@gmail.com o email em anexo (anexo 1) que pertence a VITOR ANDRE VIANA, que eh o advogado que ira protocolar os documentos de cada cliente
+dai o site https://certisign-app-aa350.web.app/certificate?orderNumber=26605683me deu o link que baixou o app CertiSign no meu celular.
+Ja no meu ceular eu coloquei o meu nome (Ricardo Cortewz toledo, CPF 50590812149 e uma senha), que acredito estar errado, deve ser o usuario do advogado, ainda nao sei ao certo
+depois, pelo celular, cheguei nessa tela em anexo 2, para adicionar uma carteira. Quero entrar nos sites dos TJs com esse certificado. Nao sei ao certo o que adicionar nessa tela, e nem se eh mesmo com o meu usuario e email rcortez.toledo que iremos entrar no Site, ate pq nao sou advogado e eh ele que tera que protolocar tudo
+Me guie pelo resto do processo ate eu conseguir me autenticar pelo certiSign nos sites dos TJs.
+Iremos comecar com o site do TJSP https://esaj.tjsp.jus.br/sajcas/login?service=https%3A%2F%2Fesaj.tjsp.jus.br%2Fpetpg%2Fj_spring_cas_security_check.
+Me de o passo a passo do zero:
+1. se eu continuo com meu usuario no CertiSign, ou se com o usuario do advogado VITOR ANDRE VIANA.
+2. como finalizar o processo de autenticar no site
+
+faca tudo pelo agente autonomo daqui sem codigo. So iremos retornar ao codigo pyrhon depois que tivemos todo o passo a passo mapeado
+
+---------------------------------------------------------------------------------------------------
+vamos melhorar 2 coisas no sistema de automacao
+1. vc agora vai pegar o que tem exatamente dentro dos colchetes [CONFERIR:], por exemplo, ou qq outra coisa dentro dos colchetes e colocar dentro da mensagem de texto que ira para o telegram. Pegur tb a pagina do erro para ser inserida na mensagem que vai pro telegram
+2. vc vai reunir as mensagens de erro de todos os clientes do telegram em uma unica imagem, que vc criara em tempo de execucao. os textos estarao assim dentro da imagem
+
+"1. cliente <negrito> Claudio Felipe Dias Cardoso </negrito> possui pendências [CONFERIR: Data Inicial]
+ 2. cliente <negrito> Ronaldo Adriano </negrito> possui pendências — [CONFERIR: nome do médico, CRM
+e data do laudo].
+ 3. cliente <negrito> Allan dos Santos </negrito> possui FALTAM DOCS
+"
+3. cada cliente deve estar um uma linha
+4. jogar tudo dentro de uma unica imagem
+5. nao mandar a imagem ainda pro telegram. Deixe na pasta do projeto para eu validar se ela ficou boa
+6. Agora vc tb vai registrar documentos faltantes como erro na mensagem de lOG. O nome da pasta CONFERIDO ou o nome do PDF CONFERIDO *.pdf tera o texto (FALTAM DOCS) ou (FALTA DECLARACAO). o que tiver entre parenteses vc registro na imagem
+7. se o texto da linha de log ficar grande na imagem pro telegram, diminua a fonte para caber na mesma linha
+8. se o PDF "CONFERIDO *.pdf" estiver sem nenhuma ocorrencia de [CONFERIR ou [, deletar a pasta 🔴 INCONSISTENCIA CONFERIDO tanto do explorer quanto do GoogleDrive
+9. se o nome da pasta tiver assim 🟡 Cláudio Felipe Dias Cardoso — CONFERIDO (FALTAM DOCS) (FALTA: procuração, hipossuficiência, sigilo, apoio), vc vai pegar apenas o 1o parenteses (FALTAM DOCS) para colocar na mensagem do telegram
+----------------------------------------------------------------------------------------------
+para a montagem do texto do telegram, mandar assim, quando for falta de documentos
+"cliente <negrito> Allan dos Santos </negrito> faltam documentos (FALTA APOIO)"
+apos o texto "faltam documentos", colocar exatamente o que foi escrito dentro do nome da pasta (FALTA ISSO) ou FALTA AQUILO), por exemplo
+ignorar por exemplo [SPA/MF] dentro do PDF, isso nao eh erro
+---------------------------------------------------------------------------------------------
+consegui o penDrive. Acessei o site eSaj do TJ SP. escolhi BRUNA ALICE e entrei
+achei o botao Criar Petição Inicial e cliquei nele. Abriu um submenu abaixo desse botao e entao escolhi 1o Grau. 
+Ao escolher 1o grau, abriu o site pronto para comecar a anexar as coisas
+eu quero que vc faca isso por aqui, usando o agente autonomo, por enquanto
+repita todos os passos que eu fiz manualmente antes de irmos pro codigo
+1. acesse https://esaj.tjsp.jus.br/sajcas/login?service=https%3A%2F%2Fesaj.tjsp.jus.br%2Fpetpg%2Fj_spring_cas_security_check
+2. com o site carregado, va para a aba certificados, escolha BRUNA ALICE DE OLIVEIRA TORRES e clicar em entrar
+3. com o site carregado, clique em Criar Petição Inicial, depois escolha 1° grau
+4. com o site carregado, encerre o prompt. so ate ai
+
+5. verifique antes nos anexos o passo a passo, imagem por imagem, para vc enxergar os passos
+----------------------------------------------------------------------------------------------------
+1. agora vamos preeencher o lado direito da tela, comecando com os DADOS PARA O PROCESSO 
+procure o botao Informar com o <span class="va-m">Informar, clique nele
+2. proximo campo eh o Foro *. abaixo dele uma combo. no caso a elisa mora em Avenida Raimundo Pereira de Magalhaes, São Paulo/SP. vc vai ter que identificar o Foro Automaticamente pela proximidade da residencia do cliente, residencia q esta dentro da minuta.pdf. Acreito que nesse caso seria o foro regional da Lapa. 
+3. depois vc vai procurar dentro da minuta pdf o texto "Dá-se à causa o valor de R$" apos isso tem o valor da acao. Vc vai colocar no campo "Valor da ação" do eSaj-TJSP (input id=inputValorAcao)
+4. a distribuicao tem que ser Sorteio sempre
+5. Despesas Processuais marcar Justiça Gratuita
+6. Competência * tem que ser civel. Se nao tiver cível na dropdown, deixe vazio
+7. depois va para Polo ativo e clique em Adicionar parte
+8. vai abrir uma DIV com varios campos, preencha o CPF que ta na minuta pdf, o nome, escolha o genero, o RG, orgao emissor, estado civil, nacionalidade, profissao, o CEP o Logradouro, o N°, completmento, bairro, Estado e cidade, tudo esta na minuta.pdf procure esses campos  e preenche o formulario
+
+lembrando que tudo ai em cima eh apenas pro eSaJSP. Como todos os TJSPs teremos que preencher isso tudo, peco que memorize os campos visuais pq iremos preencher isso acima nos eProcs/eSAJs de todos os estados
+----------------------------------------------------------------------------------------------------
+como a advogada me disse que tudo agora ta migrando para os eProcs, a prioridade sera o eProc do estado
+o Foro Central fica no EPROC do TJSP
+vamos entrar no eProc do TJSP https://eproc1g.tjsp.jus.br/eproc/ e refazer todo o passo a passo para a Elisa
+eu peguei um novo Token do VITOR ANDRE, que aparece logo abaixo do da BRUNA
+--------------------------------------------------------------------------------------
+a maioria dos estado estao migrando para o eProc. Poucos ainda tem eSaj ou outro regional
+
+entrei no eProc do TJSP manualmente. Porem primeiro vamos fazer o passo a passo que permite abrirmos os sites com varios tokens de varios advogados
+vc vai colocar num arquivo JSON os dados dos tokens que ja estao caddastrados em configuracoes. Nos ja temos 3 tokens catalogados nessa maquina, 2 do VITOR e 1 da BRUNA. 
+no JSON vc vai colocar o nome do advogado, a OAB, nro Token e a senha.
+como default, o ultimo token do VITOR ANDRE VIANA eh o que ta valendo. A senha desse token eh 1234, e o da bruna 2012. o do primeiro deixa vazio. 
+pelo site do eSaj os tokens carregam os certificados na comboBox, e vc ja aprendeu como entrar selecionbando o token certo. Aogra no site do eProc abre uma janela conforme o anexo 2. nessa janela Eu dei duplo clique no 2o Token do Vitor e pediu a senha do Autehtihcator. Dai eu fui no MS Autenhticator, q ja tinha o qrCode instalado e vi o numero e digitei o nro no campo. Logo em seguida marquei a checkbox nao usar mais o 2o fator e cliquei em entrar
+o site do eProc PR eh o  https://eproc1g.tjpr.jus.br/eproc/controlador.php?acao=painel_adv_listar&acao_origem=principal&hash=d1504188ffb69224a15859a1a23bf0c7.
+
+vamos usar tb o eProc SP que eh https://eproc1g.tjpr.jus.br/eproc/controlador.php?acao=painel_adv_listar&acao_origem=principal&hash=d1504188ffb69224a15859a1a23bf0c7
+
+verifique todos os eProcs na internet e atualize no catalogo.json
+
+vamos comecar nosso processo de aprendizado e automacao de protocolos pelo TJPR
+
+eu vou fechar o site aqui e vc vai:
+1. entrar eproc do TJPR
+2. vai clicar em Certificado Digital
+3. se aparecer a janela dos tokens, escolha a que esta por padrao do JSON de tokens e duplo clique na janela ou sendKey (veja a melhor opcao). 
+4. se aparecer a senhja do PIN, digitar a senha automaticamente do token padrao
+5. ao aparecer a janela pedindo para inserir o 2o fator de autenticacao com o campo editbox pedindo senha, passe pra mim pq esse eh o passo manual. Dai eu irei digitar a senha e irei marcar o checkbox (nao usar mais o autenticador da proxima vez) e assim que passar dessa tela vai abrir a tela do eProc igual a imagem do anexo 1 aqui
+6. Dai vc vai clicar no botao Peticao inicial
+7. depois vc vai ver uma tela compativel com o anexao 3. abra a 1a combo "Desejo entrar com a ação em", coloque a cidade do cliente que ele reside ou a que esta na minuta. Se nao tiver na minuta, descobrir 
+8. depois va para combo de rito e selecione RITO ORDINÁRIO (COMUM) dentro da combo
+9. Pule Área e Classe e Va para "Nível de Sigilo do Processo:" e selecine Sem Sigilo
+10. preenhca o valor da causa: com o valor q esta na minuta
+
+so ate ai
+--------------------------------------------------------------------------------------\
+fiquei sabendo que o TJPR ta implantando ainda o eProc e nao terminou toda a migracao ok.o Rito ORDINARIO COMUM deveria ter carregado a combo classe e depois a combo Area. Se ainda nao tem, eh pq ainda ta valendo o sistema antigo.
+vamos fazer o seguinte
+a regra sera sempre essa: 1o Vc ira logar no eProc do TJ Estado. se comecar a preencher e ver que nao tem os dados ainda, vc ira deslogar e entrar no site antigo, por fallback.
+no caso do TJPR, o fallback seria o projudi https://projudi.tjpr.jus.br/projudi/
+coloque essa regra no catalog.json. va na internet e veja todos os eProcs dos estados como 1a opcao e todos os sistemas residuais de acao civel que entra com certificado como fallback
+------------------------------------------------------------------------------------------------
+boa! agora memorize o print anexo
+vc vai digitar no campo assunto "Indenização por dano material" , clicar em filtrar (ou dar enter), esperar a TreeView carregar e clicar no treeNode "Indenização por dano material (02200208)" que esta dentro de "Indenização por dano material (022002)". Assim que vc clicar nesse TreeNode, os campos  Norma:, Artigo: e GLossário: serao preenchidos automaticamente. 
+Depois clique em proxima
+-------------------------------------------------------------------------------------------------
+certo! Estamos no passo 3 agora. Estude as imagens em anexo! uma a uma
+1. Preencha o CPF da ELISA FERNANDES (ela sera a cobaia agora) e clique em consultar (anexo 1)
+2. apos, ela ira aparecer em Resultados da Busca, numa tabela, Troque a combo q ta na coluna Principal, de Não para Sim e na coluna Ações, clique em Incluir (anexo 2)
+3. apos, aparecera outra tela como Elisa como "Partes (autores) a utilizar neste ajuizamento" dentro uma tabela, na coluna Justiça Gratuita, troque o valor para Requerida e Clique em Próxima (anexo 3)
+4. Aparece agora a tela de Réus. Troque CPF por CNPJ em Tipo Pessoa, preencha o CNPJ das empresas de apostas de BET que estao na minuta, clique em consultar. (anexo 4)
+5. Apos, devera aparecer a pessoa juridica na tabela. Dentro da tabela, coluna Ações, clique em Incluir. (anexo 5).
+6. Repita o passo 4 e 5 ate acabarem os CNPJs encontrados na minuta
+------------------------------------------------------------------------------------------------
+boa!
+Chegamos na etapa 5 de 5. Hora de escolher os docmentos e preencher algumas caixas
+
+1. nos checkboxes, vc ira preencher apenas 3 (anexo 1):
+	* requer liminar
+	* ⁠juízo 100% digital
+	* ⁠não tenho interesse em conciliar 
+2. depois vc vai clicar em Escolher Arquivo (anexo 1). 
+3. Envie todos os documentos por SendKeys ou da forma que vc achar melhor
+4. a tela ficara na forma do anexo 2, com todos os documentos na tela, porem precisando ser preenchido o tipo (combo). leia o conteudo inteiro dos tipos e selecione o tipo mais adequado pro documento selecionado, igual vc fez no eSaj. Procure o que mais se adequa ao caso
+5. depois selecione o sigilo para "Segredo de Justiça" para todos os documentos
+6. ao final clique em Confirmar seleção de documentos
+------------------------------------------------------------------------------------------------
+de tudo certo. Pedi confirmacao dos advogados do passo a passo e recebi o seguinte feedback
+[10:43, 28/07/2026] Ricardo Cortez Toledo: confirmem os tipos
+[10:44, 28/07/2026] Ricardo Cortez Toledo: se ha algo errado
+[10:45, 28/07/2026] Vitinho: A ordem tem que ir diferente ao meu ver. Os documentos não podem estar antes da inicial
+[10:47, 28/07/2026] Vitinho: 1 inicial/2 documentos pessoais/3 comprovante de residência/4 procuração/5 declaração de hipossuficiência/6 declaração de quebra/ depois os demais
+[10:47, 28/07/2026] Ricardo Cortez Toledo: A ordem tem que ir diferente ao meu ver. Os documentos não podem estar antes da inicial
+A IA como sempre usou a ordem alfabetica...vou calibrar isso...obg
+
+memorize a ordem acima, para que possamos usar no codigo python num futuro proximo
+------------------------------------------------------------------------------------------------
+agora vamos fazer do zero. Fechei o eProc do TJSP. 
+Vc deve abrir o TJSP e fazer desde o click no Certificado Digital. Se Aparecer a janela de token, escolher o token definido como padrao. passar a senha. 
+Se pedir o 2o FA, idenifique, deve abrir um editbox aguardando o preenchimento da senha temporaria dentro do Authenticator. Se isso acontecer, me avise, para que eu passe a senha, e avance para a tela inicial. A tela inicial tera sempre o botao de peticao inicial, como vc ja deve ter memorizado.
+se nao pedir o 2o FA, continue.
+Va ate o fim, chegando na tela 5/5 (anexo dos documentos)
+nosso maior obstaculo sera mesmo o login no eProc, pq podemos bater na sua dificildade de entrar sozinho. Depois iremos ver essa questao de como automatizarmos ate isso
+por ora, execute todos os passos desde a abertura do eproc TJSP. Fique monitorando
+Se chegarmos ate o fim, memorize tudo e coloque no codigo
+-------------------------------------------------------------------------------------------------
+agora vc ira apagar todas as pastas dos clientes localmente (explorer) entrar no google drive e baixar apenas os 🔵 com CONFERIDO/CONFERIDO (FALTA APOIO), listar por ordem descrescente os valores das causas e listar em tabela quais eProcs eles pertencem.
+assim que vc me listar os eprocs e abrir eles lado a lado no browser, eu vou tentar entrar em todos e conferir manualmente se eu consigo simular ate a etapa 5 todos eles. Se tiver 2 clientes do mesmo estado, abra 2 eprocs do mesmo estado, nao tem importancia
+
+no proximo prompt eu vou te falar para acompanhar meu processo
+
+----------------------------------------------------------------------------------------------
+nao se preocupe. os protocolados.txt sao fake. eu ainda nao protocolei manualmente. na vdd, esse txt sera gerado apos voce, claude, protocolar de vdd e mandar mensagem pro grupo no Telegram que foram protocolados de vdd (provavelmente amanha ou depois de amanha). 
+ainda estamos na fase fake, portanto, nao se preocupe. 
+usei apenas o PROTOCOLADO.TXT no codigo para simular como vc ja tivesse feito o protocolo, para nao baixar de novo no Drive.
+esse teste de agora vai abrir os browsers e vc listara em tabelas nome do cliente -> eProc associado, para eu fazer manualmente e ver se eProc eh de vdd o site oficial de protocolo. Se for, eu irei ate a fase 5/5 e nao irei protocolar de vdd, mas testar se tudo foi bem ou se eu devo usar o fallback para eSaj, projudi ou outro.
+eu irei te avisar cada cliente/eProc se deu certo ou precisou abrir fallback
+----------------------------------------------------------------------------------------------
+eu deletei todos os clientes da pasta local. como eu tinha dito, nao eh protocolo de vdd. 
+agora baixe novamente os CONFERIDOS
+depois me liste numa tabela, por ordem de valor da acao, os eProcs de cada minuta com seu respectivo fallback (eSaj, PJE, Projudi, etc), dessa forma
+-------------------------------------------------------------------------
+Nome  -  TJ     - Site 1 e 2         - Valor da Acao
+Jose    tjpr    eproc.tjpr.gov.br     R$ 3.100.000,00
+				projudi.tjpr.gov.br   
+				
+Vitor 	tjsp    eproc.tjsp.gov.br     R$ 2.300.000,00
+				esaj.tjsp.gov.br
+-------------------------------------------------------------------------
+Como eu disse, em breve os 27 eProcs estarao prontos. Precisamos entrar 1o nos eProcs pra depois, por fallback, irmos pros oustros sites, mesmo que esteja na minuta inicial, vc nao pode decidir ir direto pro eSaj ou outro. 
+Primeiro tente o eProc. 
+vamos novamente. 
+vc fara tudo acima por agente autonomo, nao rode o py ainda.
+1) baixe os CONFERIDOS
+2) me liste as maiores acoes ate a menor
+3) crie a tabela acima no prompt
+4) abra os eprocs de cada acao
+---------------------------------------------------------------------------------------
+troque o nome do eproc_tjsp_peticionar para eproc_peticionar, pq todos os eprocs tem a mesma interface no site, funcionando igual pra todos. EU so aciono o eproc_peticionar.py quando cai na tela pos-login de usuario
+---------------------------------------------------------------------------------------
+eu vou rodar o programa agora, e se protocolar ok, vai me dar o nro do processo.
+eu vou dar print na pagina com o nro do processo e demais informacoes que vc precisa enxergar para mandar para o nro de whatsApp que vc precisa mandar. Essa mensagem de texto acionara outro robo do outro que fara outras acoes.
+fique atento ao proximo prompt
+---------------------------------------------------------------------------------------------
+apareceu a janela principal escrito Processo Distribuido
+N° Processo: 5005901-86.2026.8.24.0007
+Abriu uma DIV em cima com os dados da parte e dos reus, porem ela nao fecha enquanto tivermos reus sem endereco completo selecionado, tipo o print do anexo 2 (FLOW PAYPAL LTDA). Eh necessario validar isso na minuta durante a insercao do reus. 
+por hora, vc precisa reconhecer as expressoes "Processo Distribuído." e "N° Processo:" na janela principal e mandar um ZAP para o nro +55 11 97852-2651, que eh um BOT, com a seguinte formatacao
+
+"Mariana Serafim da Costa 
+Processo número: 5005901-86.2026.8.24.0007
+Juízo da Unidade Judiciária de Cooperação da Comarca de Biguaçu
+Cpf 04117246909, Valor da causa: R$ 1.650.000,00"
+
+Para isso, crie uma API para comunicacao com o whatsApp
+---------------------------------------------------------------------------------------------
+Processo distribuído 
+Mariana Serafim da Costa 
+Processo número: 5005901-86.2026.8.24.0007
+Juízo da Unidade Judiciária de Cooperação da Comarca de Biguaçu
+Cpf 04117246909, Valor da causa: R$ 1.650.000,00
+-----------------------------------------------------------------------------------------------
+agora faca o seguinte
+integre o eproc_peticionar.py juntom com o AutomacaoPeticoesGoogleDrive.py, onde:
+Vc vai, apos finalizar o download de todos os conferidos (e apagando os que deram duplicidade [q tinha na pasta FALTA EXTRATO, etc) verificar os que sao de eProc e enfileira-los e em memoria, por ordem descrescente de valor da causa, e depois os outros sites, tb por ordem descrescente de valor da causa
+vc vai pegar todo o codigo eproc_peticionar.py onde o programa faz print de tela e adaptar para printar no Memo do AutomacaoPeticoesGoogleDrive
+Vamos fazer assim o passo a passo do programa unico (mas ainda modular):
+
+1) download de todos os novos clientes CONFERIDO do GoogleDrive (pular os que estao com protocolados.txt na pasta local)
+2) NAO BAIXAR MAIS do google Drive os que estao com FALTA EXTRATO, HIPOSUFICIENCIA...,etc, apenas o CONFERIDOs puro e CONFERIDO (FALTA APOIO) apenas continuarao baixando
+3) os clientes que estao no Google Drive agora como DISTRIBUÍDO e na pasta local ainda constam como CONFERIDO, pode apagar, a pasta local toda. Ja nao eh mais necessario
+4) Apos o download de tudo, identifique quais sao as causas maiores e faça uma mini table dentro do Memo dessa forma 
+Cliente  -  Valor Causa -  Estado -  Site
+------------------------------------------------------
+XXXX		R$ 999.999,00    SP       Eproc.tjsp
+
+, exibindo primeiro os eProcs e depois os outros sites (na colunao Site coloque apenas assim Eproc.tjsp, por exemplo, nao precisa link todo)
+5) depois dos Eprocs, listar os demais sites, tb ordenados por valor descrecente (PJe, projudi, etc), foco sera 100% o valor da causa
+
+6) depois de tudo baixado e a ordem exibida no memo, iniciaremos chamando os eProcs, 1 por 1, desse forma:
+	6.1 - como ja tem no codigo eproc_peticionar.py para identificar se tem eProc aberto, nao precisaremos mais dele, pois iremos sempre abrir uma ABA nova com o eProc do Estado da pessoa em foco. Abra o eProc da pessoa 1
+	6.2 - identifique o botao Certificao Digital e clique nele para abrir o Token
+	6.3 - passe a bola pra mim, para eu clicar no token e passar o 2o FA
+	6.4 - fique aguardando parado, exibindo em vermelho Aguardando usuario Escolher Tokem, Senha PIN e 2FA. Repita a mesma mensagem de 4 em 4 segundos. chegando em 60s, troque pra 1min..1min4eg....1min12...
+	6.5 - se em 2 minutos o usuario nao chegar na tela inicial do advogado, mostre mensagem INDO PARA O PROXIMO CLIENTE, va para a pessoa 2, abrindo o 2 eProc e nova ABA e volte pro passo 6.1
+7) identificado a tela do advogado com o botao Peticao Inicial, comece a preencher os campos ate o passo 5/5, e no final, clique em protocolar. Se der erro, logue no memo, sempre de vermelho os erros. Se passou a tela de protocolar e apareceu o nro do processo na tela principal, mesmo com a DIV aberta na frente (como ja vimos mais cedo q acontece com eProc TJSC que pede pra inserir um endereco de reu q ta sem endereco para poder fechar essa dIV), monte a mensagem e envie ao telegram
+
+8) nao abra outro eProc ate acabar todo o procedimento
+
+9) finalizados os clientes eProcs, comece a abrir os clientes dos outros TJs, apenas abrindo aba por ABA, mas sem fazer nada pq ainda nao tratamos esses dados
+-----------------------------------------------------------------------------------------------
+agora vc vai mudar a interface grafica
+vc vai criar 2 DIVs,
+
+1. acima, pegando a largura toda, escrito VITORBOT ao centro centralizado
+2. panel lateral esquerdo: botao Iniciar em azul com mudanca de BGColor no onmouseOver
+3. div central que pega o resto da area ate o final, que contera inicialmente a imagem q esta em Imagens\vitorBOT.jpg. Colocar ela com 60% de altura e largura centralizada vertical e horizontalmente
+4. ao clicar no botao, esconder a panel da imagem e mostrar a panel contendo o Memo, que fara todo o trabbalho
+5. ao final, nao fechar nunca mais o aplicativo
+6. nao iniciar imediatamente o servico. agora espera clicar no botao Iniciar
+7. interface escura, como ja esta sendo 
+-----------------------------------------------------------------------------------------------
+eu esqueci um passo importante depois de clicar no botao protocolar
+vc tem salvo no codigo e na sua memoria que apos o clique do botao protocolar vem a tela com o texto "Processo Distribuido" e pode vir tb, em alguns Eprocs, uma DIV acima flutuante "Custas Processuais" (conforme print anexo 2 e 4), q pede para completar enderecos para REUS sem enderecos. 
+eu esqueci de dizer que apos o botao protocolar e antes de aparecer a tela com o texto "Processo Distribuido", pode aparecer uma DIV flutuante com titulo "Peticionamento Eletrônico" (print anexo 1 e 3) e com um botao ao final chamado "Confirmar.....", de azul
+Altere o codigo para:
+1. Apos o botao Protolocar, se aparecer a DIV flutuante escrito "Peticionamento Eletrônico" (print anexo 1 e 3), vc vai procurar e clicar no botao "Confirmar...."  (pode estar escrito Confirmar Ajuizamento) no final da DIV, botao azul. 
+2. Clicando nesse botao, aparece entao a tela final "Processo Distribuido" com o nro do Processo, nome da Juiz e qual vara foi distribuida a acao, podendo aparecer ou nao a DIV flutuante de "Custas Processuais" - print anexo 2 e 4. Pegue a informacao de nro Processo e demais para mandar o telegram 
+(Exemplo)
+"Processo distribuído 
+Mariana Serafim da Costa 
+Processo número: 5005901-86.2026.8.24.0007
+Juízo da Unidade Judiciária de Cooperação da Comarca de Biguaçu
+Cpf 04117246909, Valor da causa: R$ 1.650.000,00 "
+-----------------------------------------------------------------------------------------------
+mudanca de regra para download dos CONFERIDO
+para baixar do google drive, agora sao os 🔵CONFERIDO, 🔵CONFERIDO (FALTA- apoio) e 🔵CONFERIDO (FALTA extratos) ou 🔵CONFERIDO (FALTA- apoio, extratos)
+e ta conferido e so faltar apoio e/ou extratos, download. Nao se ligue em - ou ( ), apenas nas palavras-chave
+-----------------------------------------------------------------------------------------------
+no PDF do Samuel, no print anexo 1, veja agora que tem Forum de Meier,  comarca da capital do Rio de Janeiro
+altere o codigo para:
+1. procurar essa regional no cabecalho do PDF ou qq referencia a Forum, para preencher a comboBox da Regional do passo 1
+2. Vc ira agora preencher como 1o campo o Valor da Causa, depois desca as combobox e termine de preencer, no passo 1
+3. Se der Erro no preenchimento do EProc, pergunte atraves de caixa de MessageBox se pode fazer fallback para o PJe/projudi do Estado. Avise no MessageBox que nao foi possivel preencher o eProc por falta o campo XXXXXXXX no TIPO/Vara/Rito, etc, dizendo se pode ir para o PJe/Projudi/eSaj do Estado do RJ, por exemplo?  
+4. Se usuario disser sim, abra o site fallback e aguarde o preechimento manual
+5. Se o usuario disser nao, abra o proximo cliente
+6. crie uma DIV abaixo do Memo que tenho uma table ou listView que insira os clientes com as mesmas colunas que vc colocou no memo, e que essa DIV so fique visivel quando chegar a lista de clientes no Memo. ela deve ser alinhado ao bottom, ter uma altura razoavel para ter no minimo 5 clientes (5 linhas) mostrando o nome da coluna fixa (anexo 2 - tirei do Zodock2.py em C:\desenv\Zodock). 
+7. essa DIV ou panel deve comecar invisivel e ficar visivel assim que tiver identificar todos os clientes no Memo
+8. Cada cliente que tiver em foco, a linha dessa TreeView ficara amarela, enquanto as outras brancas
+9. no 2o cliente focado, a 2a linha ficara amarela ate que todas as linhas fiquem amarelas
+10. ao clicar em iniciar, limpar a treeview e o Memo e esconder a DIV pai da TreeView
+----------------------------------------------------------------------------------------------
+1. eProc TJRJ - Samuel Santos de Oliveira, preencheu Forum, Rito porem nao preencheu a Area, mas ela na combo. Veja a vara civel no anexo. Arrumme
+2. Coloque no MessageBox o 3o botao Sair. Se clicar em Sair, o processamento para
+3. Na treeView, retire o BGColor amarelo quando o cliente ja tiver sido feito. Vai ficar amarelo agora apenas o cliente em foco no loop
+----------------------------------------------------------------------------------------------
+em alguns Eprocs, o passo 2, se nao achar dano material na pesquisa, procure Obrigacoes, conforme anexo Eu entrei manualmente no eProc TJRJ e achei isso. 
+1. Dano Material
+2. fallback vai Obrigacoes
+----------------------------------------------------------------------------------------
+parece que o site eproc TJRJ nao ta clicando em Proxima no passo 2, pode ser so impressao.
+tentei manualmente mas nao consegui. 
+
+eu nao sei pq vc joga a mensagem no memo "nem o assunto principal ('Indenização por dano material') nem o fallback ('Obrigações') foram encontrados na arvore de assuntos - a estrutura pode ter mudado (revisar 'Selecionar Assunto Principal' manualmente).", pq assi q ela apareceno memo, eu vejo na tela o print em anexo.
+Faca o seguinte agora:
+1. Tente dano material
+2. se nao achar, tente Obrigações
+3. se tentar Obrigações, aguarde para ver Obrigações na tela, vc uma hora ele aparece. Aguarde alguns segundos e clique botao Proxima. Se ele tb nao tiver clicando pro passo 3/5, dai vc vai abrir um messagebox informando que nao esta conseguindo pular para o proximo passo e se o usuario deseja fazer isso manualmente. 
+4. Se clicar q deseja fazer manualmente, apareça um botao na tela "Voltar para o Robô.", quando ela clicar nesse botao, analise automaticamente em que tela ela esta, se no passo 2, 3, 4, 5, vc mesmo sabera pelos textos que vc procura em cada pagina no eProc.
+5. RJ nao tem fallback, retire o botao do Fallback
+6. no mesmo messagebox, deixe os outros 2 botoes ir para o proximo cliente e sair.
+7. Deixe a interface do VitorBot (nome que criei para esse app) marrom, como no Zodock2
+8. Crie um botao antes de iniciar "Abrir WhastApp" com o icone do zap a esquerda antes da palavra Abrir
+9. ao clicar, abra uma aba do WebwhatsApp, se nao tiver aberto, para digitar o qrCode.
+10. deixe logado o whatsApp pq usaremos para enviar a mensagem 
+"Processo distribuído 
+SAMUEL SANTOS DE OLIVEIRA 
+Processo número: 3002340-08.2026.8.19.0208
+Juízo da 4ª Vara de Família da Regional do Méier
+Cpf 038.043.907-73, Valor da causa: R$ 880.000,00 " apenas apos termos conseguido vermos a mensagem "Processo Distribuido"
+11. a mensagem sera enviada pelo WebWhatsApp para no "Torres & Viana BOT", numero 11 97852-2651 (em breve esse contato sera cadastrado pela tela de configuracoes)
+----------------------------------------------------------------------------------------
+eu verifiquei hoje pela manha que Obrigações nao eh o ultimo nivel da arvore, e que dependendo do horario, o comportamento do site fica estranho, mas que pela manha e tarde as coisas voltam
+portanto, altere para pesquisar:
+1. Dano material
+2. fallback jogo
+
+se nao tiver 1 desses 2, ja abra a janela do messagebox para fazer manual ou pular
+
+outra coisa, eu verifiquei que vc nao respeitou o 2o da lista quando tava fazer o eProc do TJSC, vc abriu o eproc TJPR e depois abriu imediatamente os PJes.....
+NAO EH PARA ABRIR NADA enquanto nao finalizarmos cada etapa...
+vc so vai para o proximo cliente quando ou tivermos o processo distruido e o envio do whatsApp enviado, ou quando o cliente clicar pular o proximo cliente
+so deve existir um unico messagebox, que tera 3 ou 4 botoes....3 se o eProc nao tiver fallback e 4 se tiver
+
+3 botoes = Fazer Manualmente - Pular proximo cliente - Sair
+4 botoes = Fazer Manualmente - fallback PJe (ou eSaj ou Projudi, vai depender do estado) - Pular proximo cliente - Sair
+
+ao final, se vc conseguir capturar processo distribuído e nro do processo e o WebWhatsApp nao tiver aberto, abra espere ele ficar ativo e depois dispare a mensagem que fiz nos prompts anteriores, para akele contato fixo 
+----------------------------------------------------------------------------------------
+o 2o cliente era o Guido, TJPR, eu cliquei para ele fazer FallBack para o projudi.
+o comportamento eh abrir o projudi (ou eSaj, ou PJe) e abrir a messagebox novamente, dizendo que a IA ainda nao foi treinada para projudi (ou eSaj, ou PJe), dando pra ele a opcao dos 3 botoes
+3 botoes = Fazer Manualmente - Pular proximo cliente - Sair
+
+hoje vc abre o projudi como fallback e em seguida ja sai fazendo o eProc do 3o cliente, dando pau tb em outro quesito de preenchimento, e eu fico perdido pra saber onde vc esta ja
+minha cabeca ainda ta pensando no projudi do 2o cliente e vc ja ta fazendo o 3o cliente, isso se perde.
+para ir pro proximo cliente e proximo eProc, mostre o messagebox sempre, A NAO SER que ele chegue a protocolar o pedido, no ultimo passo, distruibuindo o processo e enviando o ZAP de Pedido protocolado. SE NAO chegar nessa etapa, mostre o messagebox
+----------------------------------------------------------------------------------------
+vamos fazer o seguinte agora. no caso do TJRJ, o Meier nao tem o assunto Dano Material ou jogo. Vc ira procurar na web qual eh a regional central em cada estado e alimentar o tj_catalog.json para fallback da regional nos eProcs. Isso se o estado nao tiver fallback pro PJe, projudi, eSaj. Se nao tiver fallback, volte no passo 1 e redirecione como fallback a regional da capital. O importante eh vencermos o passo 1 e 2 no preenchimento, para conseguirmos chegar ate o passo 3 (cliente) pra frente e conseguirmos protocolar tudo
+----------------------------------------------------------------------------------------
+nova regra de negocio explicado pelo consultorio de advocacia
+nao iremos mais enviar o procesos para outra regional, sera sempre a mesma regional do forum que esta na minuta, portanto exclua a ultima regra que eu enviei pra vc. Vc fara assim
+1. Dano Material
+2. Jogo (fallback 1)
+3. Direito Civil -> escolher abaixo qualquer assunto dentro de Direito Civil que chegue ate o ultimo nivel. 
+4. No caso do TJRJ, o primeiro assunto que veio foi "Bem de Familia Legal", Escolha esse. 
+5. Vc vera embaixo que apareceu o label "Glossario:". Se vc viu esse label Glossario, inclua ele como assunto clicando no botao "Incluir" <button id=btnIncluirAssunto>, e depois clique em  proximo. 
+6. Se o eProc nao tiver esse botao Incluir, eh so clicar em Proximo mesmo (tipo o TJSP)
+----------------------------------------------------------------------------------------
+vc descumpriu comigo 2 acordos que ja tinhamos implementados
+1. eu cliquei proximo cliente e vc abriu todos os PJes da lista e no final vc foi pro eSAJe clicou em Certificado Digital. Eu ja nao disse que vc teria que nmostrar a messagebox "Pje ainda nao foi treinada pela IA, o que gostaria de fazer ? 
+botoes RESOLVEER MANUALMENTE proximo cliente e Sair?
+
+2. quando cheguei na tela do eSaj, fui pra tela principal do advogado, com o botao la de Peticao Inicial e vc nao clicou, n fez nada. ficou parado. Tinhamos combinado que vc clicasse em Criar Peticao Inicial -> 1o grau e vc para a tela de upload de arquivos. Vc nao fez. Nos ja treinamos no eSAJ. nao tudo, mas ja fizemos bons passos
+----------------------------------------------------------------------------------------
+Processo distribuído 
+MAYKSON WILLAMS DOS SANTOS DE OLIVEIRA
+Processo número: 5041968-02.2026.8.24.0023
+3ª Vara Cível da Comarca da Capital (Florianópolis/SC)
+Cpf 044.036.162-16, Valor da causa: R$ 24.315,93
+----------------------------------------------------------------------------------------
+eu falei com um juiz aqui e 2 advogados e eles disseram o segubinte:
+precisamos rever os conceitos sobre o TJSP. O principal sempre sera o eProc e o eSAJ sera o fallback
+tem que olhar sempre o bairro do cliente e o valor da acao. Nao eh uma regra fixa. 
+principalmente o bairro do cliente, apenas os clientes com bairro no centro de SP, vao para o Foro Central Civel, que inclusive nao trata do nosso caso, Dano Material ou Jogo.
+entao eles disseram o seguinte, pra escrever pra vc
+"Tendo em vista que se trata de uma ação de reparação de dano com base no cdc, peca pra ela sempre olhar o endereço do autor, o valor da causa e olhar a norma de organização judiciária do estado para saber quem o foro competente"
+com base nisso acima, procure na web, tendo sempre em mente que eProc primeiro e eSAJ como Fallback
+atualize o tj_catalog.json
+descubra na web, principalmente Sao Paulo, que esse estado em bem grande e 
+----------------------------------------------------------------------------------------------
+eu nao sei qual botao vc clicou mas gerou uma tela intermeediaria no print em anexo, veja a  tela que ele gerou . Tem um print aqui. Deeve ser provavelmente uma tela de confirmacao de caastramento.
+na tabela que ele crioou tem na 1a linha da tabela o nome do cliente Jose Carlos Duarte que vc protocolou. Na ultima coluna tem o botao continuar. 
+memorize apenas pelo print em anexo, pq eu vou clicar no botao continuar manualmente e quero que vc apenas eescreva no codigo do projeto para clicar nesse botao, o objeto eh <button class="btn btn-secondary btn-sm botao-continuar-editar-peticao">
+se aparecer essa tela do print em anexo, clique em continuar que ele volta para a tela inicial de protocolo
+------------------------------------------------------------------------------------
+depois quando vc volta para a tela principal e clica no botao protocolar, apareece uma caixinha DIV com a pergunta Confirma o envio da petição? SIM e NAO. Clique em sim (pelo codigo). o bt SIM eh <button class="btn btn-block confirm-button btn-success">
+insira no codigo
+----------------------------------------------------------------------------------------
+executei o programa e nao protocolei o Jose Carlos no eSAJ, pq ele eh via eProc, mas que bom que vc memorizou tudo em codigo para qq 1 no esAJ
+pelo eProc TJSP vc ta procurando forum central para o  Jose Carlos e ja vimos que eh o Foro de Santo Amaro (pelo eSAJ). Corrija o tj_catalog para tb aplicar a regra das regionais pelo bairro do cliente. pelo cep dele a regional eh Santo Amaro, conforme o priont
+corrija
+----------------------------------------------------------------------------------------
+deu erro de conexao pra mandar ZAP. Isso nao pode acontecer de jeito nenhum! o outro robo precisa saber que houve o protocolo por parte do robo.....Jamais pode dar erro. 
+se deu erro pra mandar mensagem no ZAP, aciona com o fallback:
+1) envia pelo Telegram a mesma mensagem, no mesmo formato "Processo distribuído...." , pro contato  ja registrado aqui
+2) entre em loop para tentar de outra forma a conexao, abra outra ABA, dê um jeito de mandar pelo zap tb, naquele contato. 
+3) se em 3 tentativas nao der certo, avise ao usuario que ja mandou pelo Telegram e parta para o proximo cliente
+
+Processo distribuído
+JULIANA MARIA DE OLIVEIRA DUARTE DIAS
+Processo número: 5005853-71.2026.8.24.0058
+Juízo da 1ª Vara Cível da Comarca de São Bento do Sul
+CPF 070.611.939-80, Valor da causa: 413.351,40
+---------------------------------------------------------------------------------------------
+antes de eu rodar, faca o seguinte:
+1. coloque os clientes que tem inconsistencia no PDF ([CONFERIR]) nas primeiras linhas da TreeView, na frente do nome da pessoa coloque a "[CONFERIR] - pag XX" e pinte a linha toda de vermelha. Eh a fonte de Vermelha, e nao o BGColor.
+2. comece o BGColor amarelo no primeiro cliente valido, seja ele a 3a ou 4a linha, comece dai e va normalmente descendo as linhas por cliente
+3. junto com o label de X clientes, colocar ao lado X inconsistencias. exemplo
+"7 clientes, 2 inconsistencias"
+---------------------------------------------------------------------------------------------
+todo cliente que for distribuido, pinta a fonte de verde na treeView e parte pro proximo
+---------------------------------------------------------------------------------------------
+inverta a ordem de prioridade por enquanto
+faca os pje primeiro e deixe os eProcs por ultima
+ate resolvermos todos os problemas do PJe/projudi
+
+
+Processo distribuído
+Samuel Werick de Azevedo — [REG]
+Processo número: 3004047-15.2026.8.19.0045
+Juízo da 1ª Vara de Família da Comarca de Resende
+Cpf 11346220662, Valor da causa: R$ 217.804,61
+---------------------------------------------------------------------------------------------
+Agora vamos trabalhar na parte grafica de configuracoes
+ao clicar no botao configuracoes, faca
+
+1) nome e nro do contato no whatsApp que recebera a mensagem de Processo DISTRIBUÍDO. Como padrao ja coloque o que vc gravou
+
+2) ListView com todos os sites dos estados contendo o site principal numa coluna e o fallback em outra coluna. tera que ter opcao em cada UF para o usuario trocar o site principal. Quando ele clicar que o fallback vira principal, o principal ja vira fallback e vice-versa. Puxar do JSON e alimentar a listView. Colocar tb as observvaoes to JSON em coluna observacoes
+
+3) outra Lista para executar na ordem de quem sera processado primeiro, o eProc, o PJe, eSAJ, Projudi ou nenhum. Quando for nenhum, ordenar pelo valor da causa descrecente, sem ordem de site.  a ordem aqui impacta na ordem de execucao da listsView que mostra o cliente em foco. Apenas os clientes com pendências ainda aparecerao 1o na lista
+
+4) tem um unico botao Salvar abaixo que salva as opcoes 1 e 2 acima
+---------------------------------------------------------------------------------------------
+1. Coloque o botao Trocar Principal <-> Fallback no bgColor Vermelho
+
+2. Nao quero janela flutunte. Faca numa DIV lateral ao painel de botoes, no mesmo lugar onde fica o Memo escondido. Crie essa DIV e deixe ela invisivel. So aparece quando clicar no botao Configuracoes e Some e volta para a tela principalk quando clicar em Salvar
+---------------------------------------------------------------------------------------------
+
+
+

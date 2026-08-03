@@ -1,0 +1,268 @@
+{
+  "AC": {
+    "uf": "AC",
+    "estado": "Acre",
+    "tribunal": "Tribunal de Justiça do Estado do Acre",
+    "sistema": "eproc",
+    "url_login_advogado": "https://portal-eproc.tjac.jus.br/",
+    "sistema_fallback": "e-SAJ",
+    "url_login_fallback": "https://esaj.tjac.jus.br/sajcas/login?service=https%3A%2F%2Fesaj.tjac.jus.br%2Fpetpg%2Fj_spring_cas_security_check",
+    "observacoes": "ATUALIZADO em 27/07/2026 (pesquisa web, NÃO testado ao vivo - confirmar antes de usar em produção): TJAC publicou o Provimento Conjunto nº 1/2026 (fev/2026) normatizando a tramitação eletrônica no eproc, migrando do e-SAJ de forma gradual por competência. Acesso via portal-eproc.tjac.jus.br, login com certificado digital ou usuário/senha cadastrados. Aplicar a mesma regra de fallback do PR: se a competência/comarca ainda não migrou (formulário sem dados), usar o e-SAJ (fallback, dados antigos preservados abaixo).",
+    "confianca": "media"
+  },
+  "AL": {
+    "uf": "AL",
+    "estado": "Alagoas",
+    "tribunal": "Tribunal de Justiça do Estado de Alagoas",
+    "sistema": "eproc",
+    "url_login_advogado": "https://eproc1g.tjal.jus.br/",
+    "sistema_fallback": "e-SAJ",
+    "url_login_fallback": "https://www2.tjal.jus.br/sajcas/login?service=https%3A%2F%2Fwww2.tjal.jus.br%2Fpetpg%2Fj_spring_cas_security_check",
+    "observacoes": "ATUALIZADO em 27/07/2026 (pesquisa web, NÃO testado ao vivo): TJAL migrou do e-SAJ pro eproc (acordo de cooperação técnica com TRF4/TJRS/TJTO). Aplicar regra de fallback: se o formulário não carregar dados pra comarca/competência do caso, usar o e-SAJ (fallback, dados antigos preservados abaixo).",
+    "confianca": "media"
+  },
+  "AM": {
+    "uf": "AM",
+    "estado": "Amazonas",
+    "tribunal": "Tribunal de Justiça do Estado do Amazonas",
+    "sistema": "e-SAJ",
+    "url_login_advogado": "https://consultasaj.tjam.jus.br/sajcas/login?service=https%3A%2F%2Fconsultasaj.tjam.jus.br%2Fpetpg%2Fj_spring_cas_security_check",
+    "observacoes": "URL padrão-ouro fornecida e verificada manualmente pelo usuário. Login CAS direto para o módulo 'petpg' (Peticionamento 1º Grau), pula a tela de escolha de instância. Testado em 21/07/2026: HTTP 200, formulário de login confirmado. Requer certificado digital ou cadastro prévio de usuário e-SAJ.",
+    "confianca": "alta"
+  },
+  "AP": {
+    "uf": "AP",
+    "estado": "Amapá",
+    "tribunal": "Tribunal de Justiça do Estado do Amapá",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjap.jus.br/1g/login.seam",
+    "confianca": "alta"
+  },
+  "BA": {
+    "uf": "BA",
+    "estado": "Bahia",
+    "tribunal": "Tribunal de Justiça do Estado da Bahia",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjba.jus.br/pje/login.seam",
+    "observacoes": "PJe 1º grau. Testado em 21/07/2026: redireciona para SSO nacional do PJe com client_id='pje-tjba-1g', confirmando que esta URL já é específica da instância de 1º grau (não há tela de escolha 1º/2º grau). Requer certificado digital (token/cartão) com uso do PJe Office para reconhecimento do certificado no navegador. ATUALIZADO em 27/07/2026 (pesquisa web): TJBA assinou acordo de cooperação técnica com TRF4/TJRS/TJTO pra adotar o eproc, mas NÃO encontrei confirmação de que a migração já começou de fato (sistema aparece como 'chegando'/planejado). Manter PJe como sistema principal até confirmar início real da migração.",
+    "confianca": "alta"
+  },
+  "DF": {
+    "uf": "DF",
+    "estado": "Distrito Federal",
+    "tribunal": "Tribunal de Justiça do Distrito Federal e dos Territórios (TJDFT)",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjdft.jus.br/pje/login.seam",
+    "observacoes": "PJe 1º grau. Testado em 21/07/2026: redireciona para SSO nacional do PJe com client_id='pje-tjdft-1g', confirmando instância de 1º grau, sem tela de escolha. Exige certificado digital ICP-Brasil A3 ('token'). Página informativa geral: https://www.tjdft.jus.br/pje.",
+    "confianca": "alta"
+  },
+  "ES": {
+    "uf": "ES",
+    "estado": "Espírito Santo",
+    "tribunal": "Tribunal de Justiça do Estado do Espírito Santo",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjes.jus.br/pje/login.seam",
+    "observacoes": "PJe 1º grau. 2º grau/Turmas Recursais é instância separada: https://pje.tjes.jus.br/pje2g/login.seam. O site do TJES confirma esta URL como a página de login do 'PJe 1º Grau' (ver https://www.tjes.jus.br/pje/1o-grau/). Não foi possível validar via requisição automatizada (o WAF da AWS do TJES bloqueia requisições não-navegador com desafio CAPTCHA/HTTP 405), mas não há indício de tela de escolha de instância nesta URL — o próprio domínio/caminho já é o de 1º grau. Login por certificado digital ou por senha cadastrada. Suporte: atendimentopje@tjes.jus.br / (27) 3334-2201.",
+    "confianca": "alta"
+  },
+  "GO": {
+    "uf": "GO",
+    "estado": "Goiás",
+    "tribunal": "Tribunal de Justiça do Estado de Goiás",
+    "sistema": "PJD (Processo Judicial Digital) / Projudi",
+    "url_login_advogado": "https://pjd.tjgo.jus.br/",
+    "observacoes": "Testado em 21/07/2026: a URL já carrega diretamente um formulário de login (campos Usuario/Senha + opção 'Acessar com Certificado Digital'), sem nenhuma tela intermediária de escolha de instância. TJGO está em transição do sistema Projudi (https://projudi.tjgo.jus.br/LogOn) para o novo PJD-TJGO; ambos compartilham a mesma base de dados e coexistem (algumas funcionalidades ainda remetem o usuário de volta ao Projudi). Recomenda-se confirmar periodicamente com o tribunal/OAB-GO qual é o portal oficial vigente, por isso confiança mantida como média (incerteza é sobre qual sistema é o 'oficial' no momento, não sobre a tela de login em si).",
+    "confianca": "media"
+  },
+  "MA": {
+    "uf": "MA",
+    "estado": "Maranhão",
+    "tribunal": "Tribunal de Justiça do Estado do Maranhão",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjma.jus.br/pje/login.seam",
+    "observacoes": "PJe 1º grau. Testado em 21/07/2026: redireciona para SSO nacional do PJe com client_id='pje-tjma-1g', confirmando instância de 1º grau. 2º grau: https://pje2.tjma.jus.br/pje2g/. Requer certificado digital A3 ICP-Brasil; sem certificado, cadastro presencial com CPF, RG/OAB e comprovante de residência. Suporte: pje.suporte@tjma.jus.br / (98) 3194-6600.",
+    "confianca": "alta"
+  },
+  "MG": {
+    "uf": "MG",
+    "estado": "Minas Gerais",
+    "tribunal": "Tribunal de Justiça do Estado de Minas Gerais",
+    "sistema": "eproc",
+    "url_login_advogado": "https://eproc1g.tjmg.jus.br/eproc/",
+    "sistema_fallback": "PJe",
+    "url_login_fallback": "https://pje.tjmg.jus.br/pje/login.seam",
+    "observacoes": "ATUALIZADO em 27/07/2026 (pesquisa web, NÃO testado ao vivo): TJMG iniciou migração do PJe pro eproc em set/2025, em 5 fases (ciclos) terminando mai/2026 - mais de 3 milhões de processos migrando via 'Migrador PJe->eproc'. Dado que os 5 ciclos já deveriam ter terminado (mai/2026, antes de hoje), o eproc é provavelmente já o sistema principal pra maioria das comarcas, mas aplicar a mesma regra de fallback: se a competência/comarca não carregar dados no formulário, usar o PJe (fallback). Recursos/competência originária de 2º grau podem ainda usar JPe-Themis separado.",
+    "confianca": "media"
+  },
+  "MS": {
+    "uf": "MS",
+    "estado": "Mato Grosso do Sul",
+    "tribunal": "Tribunal de Justiça do Estado de Mato Grosso do Sul",
+    "sistema": "eproc",
+    "url_login_advogado": "https://tjms.jus.br/eproc",
+    "sistema_fallback": "e-SAJ",
+    "url_login_fallback": "https://esaj.tjms.jus.br/sajcas/login?service=https%3A%2F%2Fesaj.tjms.jus.br%2Fpetpg%2Fj_spring_cas_security_check",
+    "observacoes": "ATUALIZADO em 27/07/2026 (pesquisa web, NÃO testado ao vivo): TJMS começou a implantação do eproc em fases por competência - 2ª fase (Juizados Especiais Cíveis) mar/2026, expansão pro interior abr/2026, e 'justiça comum' (cível geral, provavelmente o que cobre nossos casos de ludopatia) a partir de jul/2026 (Ofício nº 27/2026/EPROCNEGOCIAL/PRES-TJMS). Expectativa de concluir a transição até o fim de 2026. Aplicar regra de fallback: se o formulário não carregar dados pra comarca/competência do caso, usar o e-SAJ (fallback, dados antigos preservados abaixo).",
+    "confianca": "media"
+  },
+  "MT": {
+    "uf": "MT",
+    "estado": "Mato Grosso",
+    "tribunal": "Tribunal de Justiça do Estado de Mato Grosso",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjmt.jus.br/pje/login.seam",
+    "observacoes": "PJe 1º grau. Testado em 21/07/2026: redireciona para SSO nacional do PJe com client_id='pje-tjmt-1g', confirmando instância de 1º grau. 2º grau: https://pje2.tjmt.jus.br/pje2/login.seam. Há também o PEA - Portal Eletrônico do Advogado (pea.tjmt.jus.br) para outros serviços administrativos, não é o sistema de petição inicial. Requer certificado digital A3.",
+    "confianca": "alta"
+  },
+  "PA": {
+    "uf": "PA",
+    "estado": "Pará",
+    "tribunal": "Tribunal de Justiça do Estado do Pará",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjpa.jus.br/pje/login.seam",
+    "observacoes": "PJe 1º grau. Testado em 21/07/2026: redireciona para SSO nacional do PJe com client_id='pje-tjpa-1g', confirmando instância de 1º grau. 2º grau e Turmas Recursais em subdomínio próprio (pje-2g). Requer certificado digital A3 ICP-Brasil (Resolução CNJ 185); sem certificado, cadastro presencial com CPF, RG/OAB e comprovante de residência.",
+    "confianca": "alta"
+  },
+  "PB": {
+    "uf": "PB",
+    "estado": "Paraíba",
+    "tribunal": "Tribunal de Justiça do Estado da Paraíba",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjpb.jus.br/pje/login.seam",
+    "observacoes": "PJe 1º grau. Testado em 21/07/2026: redireciona para SSO nacional do PJe com client_id='pje-tjpb-1g', confirmando instância de 1º grau. Cadastro/login por certificado digital (e-token ou smartcard) ou solicitação de senha via CPF/CNPJ e e-mail cadastrado. Suporte: https://portaldousuario.tjpb.jus.br/ / 0800 052 8051.",
+    "confianca": "alta"
+  },
+  "PE": {
+    "uf": "PE",
+    "estado": "Pernambuco",
+    "tribunal": "Tribunal de Justiça do Estado de Pernambuco",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.cloud.tjpe.jus.br/1g/login.seam",
+    "observacoes": "PJe 1º grau migrou para novo domínio em nuvem (comunicado oficial: 'PJe 1º Grau tem novo endereço para acesso', portal.tjpe.jus.br). Testado em 21/07/2026: a URL antiga (pje.tjpe.jus.br/1g/login.seam) ainda funciona e redireciona automaticamente para este novo domínio via SSO nacional (client_id='pje-tjpe-1g-cloud'), confirmando instância de 1º grau; título da página confirma '1º Grau'. 2º grau é instância separada (loginOld.seam em domínio próprio). Certificado digital obrigatório para advogados.",
+    "confianca": "alta"
+  },
+  "PI": {
+    "uf": "PI",
+    "estado": "Piauí",
+    "tribunal": "Tribunal de Justiça do Estado do Piauí",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjpi.jus.br/1g/login.seam",
+    "observacoes": "CORRIGIDO: o domínio anterior no catálogo ('tjpi.pje.jus.br') estava com a ordem invertida e não resolve (DNS falha). O domínio correto é 'pje.tjpi.jus.br'. Testado em 21/07/2026: redireciona para SSO nacional do PJe com client_id='pje-tjpi-1g-new', confirmando instância de 1º grau, título 'Processo Judicial Eletrônico - 1º Grau - TJPI'. Cadastro via certificado digital (e-token/smartcard). Suporte: pje@tjpi.jus.br / (86) 3215-7419 ou (86) 3230-7800.",
+    "confianca": "alta"
+  },
+  "PR": {
+    "uf": "PR",
+    "estado": "Paraná",
+    "tribunal": "Tribunal de Justiça do Estado do Paraná",
+    "sistema": "Projudi",
+    "url_login_advogado": "https://projudi.tjpr.jus.br/projudi/",
+    "sistema_fallback": "eproc",
+    "url_login_fallback": "https://eproc1g.tjpr.jus.br/eproc/",
+    "observacoes": "ATUALIZADO em 27/07/2026: TJPR iniciou migração do Projudi (sistema customizado próprio, 15+ anos) para o eproc em abril/2026, em 9 fases por tipo de competência até jan/2027 (Decreto Judicial nº 189/2026). Projudi continua rodando em paralelo durante a transição - cada competência migra por vez. CONFIRMADO AO VIVO em 27/07/2026: login por certificado digital funciona (janela nativa 'Selecione um certificado' embutida no Chrome, não top-level - ver memória eproc-tjpr-aprendizado). CONFIRMADO EM 28/07/2026 (testado em 2 comarcas: Ibiporã e Curitiba/capital): o combo 'Área' da Petição Inicial NUNCA popula pra Rito Ordinário (Cível) em NENHUMA comarca testada - a competência Cível ordinária ainda não foi migrada pro eproc em lugar nenhum do PR (só Juizado Especial/Fazenda Pública estão no piloto). REGRA ATUAL (até o TJPR avançar a migração pra Cível): usar direto o Projudi (fallback) pra casos de ação cível ordinária (ex: Ludopatia) no PR - nem tentar o eproc pra esse tipo de caso, já que o login funciona mas o formulário sempre trava no mesmo lugar. Login antigo do Projudi: CPF/CNPJ e senha, ou certificado digital A3. Consulta pública Projudi: https://consulta.tjpr.jus.br/projudi_consulta/. Suporte OAB-PR: (41) 3250-5700.",
+    "confianca": "alta"
+  },
+  "RJ": {
+    "uf": "RJ",
+    "estado": "Rio de Janeiro",
+    "tribunal": "Tribunal de Justiça do Estado do Rio de Janeiro",
+    "sistema": "eproc",
+    "url_login_advogado": "https://eproc1g.tjrj.jus.br/eproc/",
+    "observacoes": "ATUALIZADO em 30/07/2026 (confirmado pelo usuario ao vivo): o PJe do RJ NAO e mais um fallback valido (nao existe mais como opcao pratica de peticionamento) - removido 'sistema_fallback'/'url_login_fallback' de proposito, NAO adicionar de volta sem confirmar com o usuario antes. Historico: TJRJ iniciou migração do PJe pro eproc desde set/2024, gradual por competência. Cadastro eproc exige primeiro acesso com certificado digital mesmo pra quem já tinha cadastro no PJe. REGRA DE NEGOCIO (confirmada pelo escritorio em 31/07/2026): a peticao SEMPRE vai pra mesma regional/foro que consta na minuta - nunca redirecionar pra outra regional (ex.: foro central da capital) so porque a arvore de assuntos dessa regional nao tem 'Dano material'/'Jogo' (caso real: cliente na 'Regional do Méier'). Ver eproc_peticionar.TEXTO_ASSUNTO_FALLBACK_2 ('Direito Civil') pro 3o nivel de fallback dentro da MESMA regional.",
+    "confianca": "media"
+  },
+  "RN": {
+    "uf": "RN",
+    "estado": "Rio Grande do Norte",
+    "tribunal": "Tribunal de Justiça do Estado do Rio Grande do Norte",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje1g.tjrn.jus.br/pje/login.seam",
+    "observacoes": "PJe 1º grau (subdomínio 'pje1g' dedicado). 2º grau: https://pje2g.tjrn.jus.br/pje/login.seam. O próprio TJRN divulga esta URL como a página 'Bem vindo ao PJe - TJRN - 1º Grau' (ver https://www.tjrn.jus.br/acesso-pje-1-grau/). Não foi possível validar via requisição automatizada (WAF Akamai do TJRN bloqueia com 'Access Denied' requisições não-navegador), mas a segregação de subdomínio por grau e a confirmação via busca tornam a classificação confiável. Suporte: www.agile.tjrn.jus.br / (84) 3673-8390.",
+    "confianca": "alta"
+  },
+  "RO": {
+    "uf": "RO",
+    "estado": "Rondônia",
+    "tribunal": "Tribunal de Justiça do Estado de Rondônia",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pjepg.tjro.jus.br/pje/login.seam",
+    "observacoes": "CORRIGIDO: a URL antiga do catálogo (pjepg.tjro.jus.br/login.seam, sem o segmento '/pje/') retorna HTTP 404. A URL correta inclui o segmento '/pje/'. 'pjepg' = PJe Primeiro Grau. Testado em 21/07/2026: redireciona para SSO nacional do PJe com client_id='pje-tjro-1g', confirmando instância de 1º grau. Requer certificado digital A3 ICP-Brasil; sem certificado, cadastro presencial com CPF, RG/OAB e comprovante de residência. Suporte: suporte@tjro.jus.br. Portal informativo: https://www.tjro.jus.br/sistema-pje.",
+    "confianca": "alta"
+  },
+  "RR": {
+    "uf": "RR",
+    "estado": "Roraima",
+    "tribunal": "Tribunal de Justiça do Estado de Roraima",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjrr.jus.br/pje/login.seam",
+    "observacoes": "PJe 1º grau. Testado em 21/07/2026: HTTP 200, título da página confirma explicitamente 'Processo Judicial Eletrônico - 1ª Instância', sem tela de escolha de instância. Exige certificado digital. Manual do advogado disponível em https://www.tjrr.jus.br/pje/manuais/Manual-do-Advogado-Procurador-TJRR.pdf. TJRR também mantém sistema Projudi legado (projudi.tjrr.jus.br) para processos antigos.",
+    "confianca": "alta"
+  },
+  "RS": {
+    "uf": "RS",
+    "estado": "Rio Grande do Sul",
+    "tribunal": "Tribunal de Justiça do Estado do Rio Grande do Sul",
+    "sistema": "eproc",
+    "url_login_advogado": "https://eproc1g.tjrs.jus.br/eproc/externo_controlador.php?acao=principal",
+    "observacoes": "eproc 1º grau ('eproc1g'). Testado em 21/07/2026: redireciona para SSO/Keycloak do TJRS com client_id='eproc-tjrs-1g', confirmando instância de 1º grau, sem tela de escolha. Acesso por usuário/senha ou certificado digital (obrigatório/recomendado para advogados peticionarem). Desde o Ato nº 52/2015-P, petições em processos eletrônicos só podem ser enviadas pelo Portal (sem fax/correio). Suporte: (51) 3210-7565.",
+    "confianca": "alta"
+  },
+  "SC": {
+    "uf": "SC",
+    "estado": "Santa Catarina",
+    "tribunal": "Tribunal de Justiça do Estado de Santa Catarina",
+    "sistema": "eproc",
+    "url_login_advogado": "https://eproc1g.tjsc.jus.br/eproc/",
+    "observacoes": "eproc 1º grau ('eproc1g'). Testado em 21/07/2026: redireciona automaticamente para SSO do TJSC com client_id='eproc-tjsc-1g', confirmando instância de 1º grau e caindo direto na tela de login (Sistema Eproc), sem escolha de instância. Cadastro de advogado feito na própria página em 'Cadastre-se Aqui > Cadastrar Advogado', recomendado usar certificado digital para validação automática. Usuário eproc = sigla do estado + número OAB (6 dígitos). ATENCAO (visto ao vivo com o cliente Maykson Willians): a Comarca da Capital (Florianópolis) tem uma 'Regional de Garantias - Florianópolis' separada, que e vara CRIMINAL/inquéritos - NAO serve pra peticao civel, cuidado pra nao selecionar por engano ao casar a Localidade Judicial.",
+    "confianca": "alta"
+  },
+  "SE": {
+    "uf": "SE",
+    "estado": "Sergipe",
+    "tribunal": "Tribunal de Justiça do Estado de Sergipe",
+    "sistema": "Portal do Advogado (sistema próprio)",
+    "url_login_advogado": "https://www.tjse.jus.br/tjnet/portaladv/login.wsp",
+    "observacoes": "Testado em 21/07/2026: a URL redireciona para https://www.tjse.jus.br/portaldoadvogado/ e carrega diretamente um formulário de login (campo CPF + senha), sem tela de escolha de instância — o Portal do Advogado do TJSE não segrega 1º/2º grau nesse ponto de entrada. Peticionamento de petição inicial e geral é feito obrigatoriamente por este portal (login com CPF e senha + verificação em duas etapas por e-mail). TJSE também usa eproc para parte dos processos, mas login do eproc do TJSE é independente do login usado em outros tribunais da comunidade eproc. ATUALIZADO em 27/07/2026 (pesquisa web): TJSE assinou acordo de cooperação técnica com TRF4/TJRS/TJTO pra adotar o eproc (manual de acesso já publicado em tjse.jus.br/portal/arquivos/documentos/eproc/manuais/advogados/acesso_sistema.pdf), mas NÃO encontrei confirmação de cronograma/início de migração pra petição inicial cível. Manter Portal do Advogado como sistema principal até confirmar.",
+    "confianca": "alta"
+  },
+  "SP": {
+    "uf": "SP",
+    "estado": "São Paulo",
+    "tribunal": "Tribunal de Justiça do Estado de São Paulo",
+    "sistema": "eproc",
+    "url_login_advogado": "https://eproc1g.tjsp.jus.br/eproc/",
+    "sistema_fallback": "e-SAJ",
+    "url_login_fallback": "https://esaj.tjsp.jus.br/sajcas/login?service=https%3A%2F%2Fesaj.tjsp.jus.br%2Fpetpg%2Fj_spring_cas_security_check",
+    "regra_foro_capital": {
+      "aplica_se_a": "AMBOS os sistemas de peticionamento da Comarca da Capital, nao so o e-SAJ - o eproc-TJSP tem o MESMO conceito de Foro Central x Foro Regional no combo 'Localidade Judicial' da Etapa 1/5 (ex.: 'São Paulo - Central Cível' vs 'São Paulo - Regional II - Santo Amaro'), so com rotulos de texto diferentes. Implementado em eproc_peticionar._determinar_termo_localidade_sp (reusa tj_browser.consultar_foro_regional_por_cep_tjsp) e em tj_browser.determinar_foro_esaj_sp - CONFIRMADO AO VIVO em 2026-08-02 que confiar no Foro/Regional citado no CABECALHO da minuta (regra generica usada pros outros tribunais, ver eproc_peticionar.preencher_etapa1) e ERRADO especificamente pra SP: a minuta do cliente José Carlos Duarte Aureliano citava 'CENTRAL' no cabecalho, mas um match por substring solto em 'CENTRAL' no combo do eproc-TJSP (que tem VARIAS entradas com 'Central' - Central Cível, Foro Central Criminal Barra Funda, JEC Central, Foro Central - Fazenda Pública/Acidentes) selecionou a ERRADA (Fazenda Pública/Acidentes) - o valor da causa (R$88.003,31, entre 40 e 500 SM) e o CEP do autor mandavam pro Foro REGIONAL de Santo Amaro, nao pro Central nenhum.",
+      "fonte": "Resolução nº 2, de 21/12/1976 (TJSP) - competência territorial entre Foro Central e Foros Regionais da Comarca da Capital, natureza funcional/absoluta (não é faculdade das partes).",
+      "acima_500_sm": "Foro Central (obrigatório, independe do bairro do autor).",
+      "entre_40_e_500_sm": "Foro Regional determinado pelo ENDEREÇO DO AUTOR - nunca do réu (fundamento: CDC art. 101, I - foro do domicílio do consumidor, aplicável às nossas ações de relação de consumo/Ludopatia). Consultar pela ferramenta oficial abaixo, nunca deduzir só pelo nome do bairro.",
+      "ate_40_sm": "Juizado Especial Cível (JEC) fica disponível, mas é OPÇÃO do autor, não obrigatório (Lei 9.099/95) - nossos casos até agora sempre passaram desse teto.",
+      "salario_minimo_usado": "NACIONAL, não o piso salarial estadual de SP (que é maior) - confirmado por jurisprudência consolidada do TJSP.",
+      "salario_minimo_valor_referencia": "R$ 1.621,00 (vigente desde 01/01/2026, Decreto nº 12.797/2025) - ATUALIZAR todo início de ano. 40 SM = R$ 64.840,00 ; 500 SM = R$ 810.500,00 (nesses valores).",
+      "url_ferramenta_oficial": "https://www.tjsp.jus.br/app/CompetenciaTerritorial",
+      "como_usar_ferramenta": "Confirmado ao vivo em 2026-08-01: trocar o <select id='optionsPesquisa'> pro value '1' (Cep - value '0' é Logradouro), digitar o CEP só com dígitos no <input id='inputPesquisa'> (uma máscara formata sozinha pra 'NNNNN-NNN'), clicar <button id='BuscarButton'>. O resultado aparece numa tabela (kendo-grid, sem id fixo confirmado) com colunas CEP/Endereço/Bairro/Foro - a última célula da linha (<td><a>NOME DO FORO</a></td>) é o que importa. A própria ferramenta avisa que o resultado é SÓ geográfico - sempre cruzar com a regra de valor da causa acima antes de decidir o Foro final.",
+      "confirmado_ao_vivo": "2026-08-01, cliente José Carlos Duarte Aureliano: CEP 05847-620 (Rua Yoshimara Minamoto, Jardim Brasília), valor da causa R$ 88.003,31 (entre 40 e 500 SM) -> ferramenta oficial retornou Foro Regional de SANTO AMARO. CUIDADO: existe mais de um bairro chamado 'Jardim Brasília' em São Paulo (um na Zona Leste perto de Itaquera, outro na Zona Sul perto de Santo Amaro - que é o do CEP 05847-620/deste cliente) - pesquisa genérica na web por nome de bairro pode achar o errado; SEMPRE confirmar pela ferramenta oficial com o CEP exato extraído da minuta, nunca pelo nome do bairro isolado."
+    },
+    "observacoes": "REESTRUTURADO em 2026-08-02 (pedido explícito do usuário, depois de conversa com um juiz e 2 advogados do escritório): o princípio EPROC-PRIMEIRO / E-SAJ-COMO-FALLBACK vale também pra SP, mesma convenção usada em AC/AL/MS/MG/PR/RJ/TO - antes este registro tinha os campos invertidos ('sistema': 'e-SAJ', eproc numa chave especial só de SP 'sistema_eproc_emergente'), o que não refletia a prioridade conceitual correta nem batia com o resto do catálogo. ATUALIZADO (pesquisa web 2026-08-02): a migração Cível pro eproc-TJSP começou em 02/02/2026 (Fase 1 - Implementação, dentro do '2º ciclo', que também cobre Registros Públicos/Falências e Recuperações Judiciais/Núcleo 4.0 Marítimo e Empresarial), depois do '1º ciclo' (Juizados Especiais Cíveis, iniciado out/2025). Migração é gradual POR COMPETÊNCIA E LOCALIDADE (nem todo foro/vara passa a aceitar petição inicial no eproc ao mesmo tempo) - por isso AINDA NÃO TESTADO AO VIVO se o eproc-TJSP já aceita peticionar Cível nos foros dos nossos clientes (ex.: Santo Amaro): TESTAR AO VIVO antes de trocar produção pro eproc - se o formulário não carregar dados pra comarca/competência do caso, usar o e-SAJ (fallback, fluxo já validado e documentado em tj_browser.py/enviar_e_classificar_documentos_esaj). Enquanto não testado, e-SAJ continua sendo o que realmente funciona na prática. Login e-SAJ CAS direto (mesmo padrão do TJAM), service apontando pro módulo 'petpg' (Peticionamento 1º Grau) - requer plugin Web Signer pra certificado digital. Peticionamento de 2º grau usa outro módulo do e-SAJ (servico=820200 na home antiga). Cronograma oficial: https://www.tjsp.jus.br/download/eproc/cronograma/Cronograma.pdf.",
+    "confianca": "media"
+  },
+  "TO": {
+    "uf": "TO",
+    "estado": "Tocantins",
+    "tribunal": "Tribunal de Justiça do Estado do Tocantins",
+    "sistema": "eproc",
+    "url_login_advogado": "https://eproc1.tjto.jus.br/eprocV2_prod_1grau/externo_controlador.php?acao=principal",
+    "observacoes": "CORRIGIDO E CONFIRMADO em 21/07/2026 (anteriormente 'baixa confiança' por não se ter localizado a URL exata). O domínio/instância de 1º grau é 'eproc1.tjto.jus.br' com o caminho de aplicação 'eprocV2_prod_1grau' (2º grau usa 'eproc2.tjto.jus.br/eprocV2_prod_2grau'), encontrado a partir de links reais na página institucional https://www.tjto.jus.br/eproc. Testado: HTTP 200, formulário de login confirmado (campo txtUsuario + senha, opção Certificado), sem tela de escolha de instância. Contato: (63) 3142-2200/2201.",
+    "confianca": "alta"
+  },
+  "CE": {
+    "uf": "CE",
+    "estado": "Ceará",
+    "tribunal": "Tribunal de Justiça do Estado do Ceará",
+    "sistema": "PJe",
+    "url_login_advogado": "https://pje.tjce.jus.br/pje1grau/login.seam",
+    "observacoes": "PJe 1º grau (caminho 'pje1grau' dedicado). Testado em 21/07/2026: redireciona para SSO nacional do PJe com client_id='pje-tjce-1g', confirmando instância de 1º grau. 2º grau: https://pje.tjce.jus.br/pje2grau/. Aceita login via Gov.br (conta nível Ouro com verificação em duas etapas) além de certificado digital. Suporte CATI: (85) 3366-2966.",
+    "confianca": "alta"
+  }
+}

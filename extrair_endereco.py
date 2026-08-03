@@ -1,0 +1,569 @@
+"""
+Le um DOCX de peticao inicial ("CONFERIDO - MINUTA INICIAL - <Nome>.docx")
+e extrai a cidade/UF onde o requerente reside, para decidir a qual
+Tribunal de Justica estadual a peticao deve ser encaminhada.
+"""
+import re
+import sys
+import json
+import os
+import unicodedata
+
+import docx
+
+UFS_VALIDAS = {
+    "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG", "MS",
+    "MT", "PA", "PB", "PE", "PI", "PR", "RJ", "RN", "RO", "RR", "RS", "SC",
+    "SP", "SE", "TO",
+}
+
+# Nome do estado por extenso -> sigla (chaves ja sem acento/maiusculo) - ver
+# _extrair_cidade_uf_extenso. Algumas minutas escrevem "Cidade — Maranhão"
+# em vez de "Cidade — MA" (confirmado ao vivo: minuta do Marcio Pinto
+# Maroun), o que RE_CIDADE_UF (so siglas de 2 letras) nunca bate.
+NOMES_UF_POR_EXTENSO = {
+    "ACRE": "AC", "ALAGOAS": "AL", "AMAPA": "AP", "AMAZONAS": "AM", "BAHIA": "BA",
+    "CEARA": "CE", "DISTRITO FEDERAL": "DF", "ESPIRITO SANTO": "ES", "GOIAS": "GO",
+    "MARANHAO": "MA", "MATO GROSSO DO SUL": "MS", "MATO GROSSO": "MT",
+    "MINAS GERAIS": "MG", "PARAIBA": "PB", "PARANA": "PR", "PARA": "PA",
+    "PERNAMBUCO": "PE", "PIAUI": "PI", "RIO DE JANEIRO": "RJ",
+    "RIO GRANDE DO NORTE": "RN", "RIO GRANDE DO SUL": "RS", "RONDONIA": "RO",
+    "RORAIMA": "RR", "SANTA CATARINA": "SC", "SAO PAULO": "SP", "SERGIPE": "SE",
+    "TOCANTINS": "TO",
+}
+# Do mais longo pro mais curto - "MATO GROSSO DO SUL" tem que ser tentado
+# ANTES de "MATO GROSSO" (senao "MATO GROSSO" bate primeiro e sobra " DO
+# SUL" pendurado, dando o UF errado - MT em vez de MS).
+_NOMES_UF_ORDENADOS = sorted(NOMES_UF_POR_EXTENSO, key=len, reverse=True)
+
+
+def _sem_acento_local(texto):
+    """Mesma logica de verificar_minuta._sem_acento, duplicada aqui pra nao criar dependencia cruzada entre os 2 modulos."""
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", texto) if not unicodedata.combining(c)
+    ).upper()
+
+
+def _extrair_cidade_uf_extenso(fonte):
+    """
+    Fallback pra quando o UF vem por EXTENSO (ex.: 'Davinópolis —
+    Maranhão'), nao pela sigla de 2 letras que RE_CIDADE_UF reconhece -
+    confirmado ao vivo em 2026-08-01. Normaliza uma copia do texto so pra
+    ACHAR a posicao do nome do estado (remove acento mas preserva o
+    tamanho da string, entao os indices batem com o texto original); a
+    cidade devolvida usa o texto ORIGINAL (com acento).
+
+    Retorna (cidade, uf, posicao_inicial_da_cidade_em_'fonte') ou
+    (None, None, None) se nao achar nenhum nome de estado por extenso -
+    a posicao inicial e usada por quem chama pra fatiar o texto ANTES da
+    cidade (mesma logica ja usada pra achar o bairro).
+    """
+    fonte_norm = _sem_acento_local(fonte)
+    for nome_uf in _NOMES_UF_ORDENADOS:
+        m = re.search(
+            r"([A-Z][A-ZÀ-Ú a-zà-ú'\-]*?)\s*[-/,–—]\s*" + re.escape(nome_uf) + r"\b",
+            fonte_norm,
+        )
+        if m:
+            return fonte[m.start(1):m.end(1)].strip(), NOMES_UF_POR_EXTENSO[nome_uf], m.start(1)
+    return None, None, None
+
+# Chunk de texto entre "residente e domiciliado(a)" e o proximo marcador
+# (telefone, e-mail, ou o trecho "por (meio de) seu(s) procurador(es)/
+# advogado(a)(s)").
+# ATUALIZADO 2026-08-01: so aceitava "seus" (plural) - a minuta do Marcio
+# Pinto Maroun usa "por seu advogado" (singular), o que fazia o match
+# FALHAR POR COMPLETO (nao so o numero/CEP - cidade/UF tambem ficavam
+# None, ja que vem do mesmo trecho) porque nenhum outro terminador
+# aparecia perto o suficiente. Aceita singular e plural, advogado(a)(s) e
+# procurador(es).
+# ATUALIZADO 2026-08-01 (2a vez), confirmado ao vivo com a cliente Rafaele
+# Cristina Rodrigues Piloto: a minuta dela usa "por MEIO DE seus
+# procuradores" (nao so "por seus procuradores") - o "meio de" no meio
+# fazia o match FALHAR IGUALZINHO ao caso do Marcio (cidade/UF/CEP todos
+# None), e o cliente sumia da fila inteira em main.montar_filas (uf=None
+# nao bate com nenhum TJ do catalogo) sem NENHUM aviso claro do motivo -
+# so o log generico "sem URL de TJ cadastrada para UF=None". "meio de" e
+# opcional agora.
+RE_TRECHO_ENDERECO = re.compile(
+    r"residente\s+e\s+domiciliad[oa]\s*(?:a|à|no|na)?\s*(.*?)"
+    r"(?:,?\s*telefone|,?\s*celular|,?\s*e-?mail|\bpor\s+(?:meio\s+de\s+)?se(?:u|us)\s+(?:procurador(?:es)?|advogad[oa]s?)"
+    r"|\.\s+(?=[A-ZÀ-Ú])|\n)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Cidade + UF dentro do trecho de endereco (ex: "Manaus AM", "Manaus/AM", "Manaus - AM",
+# "Sao Paulo — SP" com travessao/en-dash)
+RE_CIDADE_UF = re.compile(
+    r"([A-ZÀ-Ú][a-zà-ú'\-]+(?:\s+[A-ZÀ-Úa-zà-ú'\-]+){0,4})\s*[-/,–—]?\s*\b("
+    + "|".join(sorted(UFS_VALIDAS))
+    + r")\b"
+)
+
+# CEP e numero do imovel dentro do trecho de endereco (ex.: "..., nº 116,
+# ..., CEP 88060-257" ou "..., nº 1.427, ap. 101, ..., CEP 20.771-421") -
+# usados pra INCLUIR o endereco na tela de Cadastro de Pessoa (autor ou
+# reu) do eproc (ver eproc_peticionar._incluir_endereco_pessoa): o CEP
+# aciona a busca automatica do proprio site (preenche Logradouro/Bairro/
+# Cidade sozinho), so falta o numero que a busca por CEP nao traz.
+RE_CEP = re.compile(r"CEP\s*(\d{2}\.?\d{3}-?\d{3})", re.IGNORECASE)
+RE_NUMERO_ENDERECO = re.compile(r"n[ºo°]\.?\s*([\d.]+)", re.IGNORECASE)
+
+# Valor da causa: confirmado contra as 12 minutas reais em carteira em 2026-07-27
+# (regex antiga so cobria "Dá-se à causa o valor de R$X", mas a redacao real varia,
+# ex: "Dá-se à causa, para os efeitos legais, o valor de R$X" ou quebras de linha
+# no meio) - o usuario sugeriu procurar as duas expressoes "à causa" e "o valor de"
+# proximas uma da outra (ate 80 caracteres de distancia) e capturar o R$ que vem
+# logo depois. Bateu nas 12/12 minutas reais.
+RE_VALOR_CAUSA = re.compile(r"à\s+causa.{0,80}?o\s+valor\s+de\s*R\$\s*([\d.]+,\d{2})", re.IGNORECASE | re.DOTALL)
+
+# Foro Regional/Central: nao e mais so em Sao Paulo (confirmado em 2026-07-26/27
+# contra 12 minutas de SP - Elisa Fernandes foi pro "FORO CENTRAL" com valor
+# R$350.000,00 e Francisco de Assis da Cruz Santana foi pro "FORO REGIONAL IX -
+# VILA PRUDENTE" com R$160.605,32; e em 2026-07-30 confirmado que a Comarca da
+# Capital do Rio de Janeiro tambem distingue por "FÓRUM REGIONAL DO <bairro>",
+# ex.: "FÓRUM REGIONAL DO MÉIER" - RJ usa a grafia "Fórum", SP usa "Foro", por
+# isso a regex aceita as duas). So procura no CABECALHO da minuta (primeiros
+# MAX_CARACTERES_CABECALHO caracteres, onde fica o enderecamento ao juizo) -
+# nunca no texto inteiro, pra nao pegar citacao de jurisprudencia de Foro de
+# outra comarca mais a frente no documento. Uma regra por teto de valor
+# (pesquisada na web: ate 500 salarios minimos = Regional, acima = Central)
+# FOI TESTADA E REJEITADA pro caso de SP - o caso da Elisa (R$350.000, bem
+# abaixo do teto de ~R$759.000 com salario minimo atual) deveria ser Regional
+# por essa regra, mas a propria minuta (redigida pela advogada) o endereca ao
+# Central. Por isso a extracao usa o texto do cabecalho da minuta (a decisao
+# que a advogada ja tomou), nao um calculo por valor.
+MAX_CARACTERES_CABECALHO = 2000
+
+RE_FORO_REGIONAL = re.compile(
+    r"F[ÓO]R(?:O|UM)\s+(CENTRAL|REGIONAL\s+.+?)\s*[—\-,]?\s*(?:D[AEO]\s+)?COMARCA",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Documento de identidade (RG) do autor - so aparece em ALGUMAS minutas (as
+# que citam CNH normalmente NAO tem RG, ver ESTADOS_CIVIS abaixo); o formato
+# visto ao vivo varia entre "documento de identidade nº 103132718 DIC/RJ" e
+# "cédula de identidade RG nº 43.873.450 SSP/SP" (numero seguido do orgao
+# emissor/UF, sigla curta opcional) - confirmado ao vivo em 2026-08-02
+# (cliente José Carlos Duarte Aureliano, e-SAJ-TJSP) que a 2a variante
+# ("cédula de identidade RG") NAO batia com a regex antiga (so aceitava
+# "documento de identidade"), fazendo extrair_rg_autor devolver (None, None)
+# mesmo a minuta tendo RG - o e-SAJ entao reclamava de campo obrigatorio
+# vazio que a minuta na verdade tinha.
+RE_RG_AUTOR = re.compile(
+    r"(?:documento|c[ée]dula)\s+de\s+identidade\s*(?:RG)?\s*n[ºo]\.?\s*([\d.\-xX]+)\s*([A-ZÀ-Ú]{2,10}(?:/[A-Z]{2})?)?",
+    re.IGNORECASE,
+)
+
+# Estado civil - usado so pra RECONHECER e EXCLUIR esse segmento da
+# qualificacao (nunca precisou ser preenchido no eproc: a integracao por
+# CPF ja pre-preenche 'Estado Civil' sozinha) na hora de isolar a
+# profissao, que fica no mesmo trecho separada por virgula.
+_ESTADOS_CIVIS = (
+    "solteir[oa]", "casad[oa]", "divorciad[oa]", "vi[uú]v[oa]",
+    "separad[oa]", "(?:em\\s+)?uni[ãa]o\\s+est[áa]vel",
+)
+RE_ESTADO_CIVIL_SEGMENTO = re.compile(r"^(?:" + "|".join(_ESTADOS_CIVIS) + r")\b", re.IGNORECASE)
+
+# Profissao do autor: o trecho entre a nacionalidade ("brasileiro,"/
+# "brasileira,") e o primeiro marcador seguinte da qualificacao ("nascido
+# em", "natural d[ao]", "portador", "inscrit[oa] no CPF") - pode conter
+# tambem o estado civil (ex.: "brasileiro, divorciado, operador de
+# radiografia, nascido em...") ou vir vazio (ex.: "brasileiro, inscrito no
+# CPF..." - minuta sem profissao). Confirmado contra 4 minutas reais com
+# fraseado bem variado (Samuel, Gilker, Marcio, Lueryson) em 2026-07-31.
+RE_TRECHO_QUALIFICACAO = re.compile(
+    r"brasileir[oa]\s*,\s*(.*?)(?=,?\s*(?:nascid[oa]\s+em|natural\s+d[ao]|portador|inscrit[oa]\s+no\s+CPF))",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def extrair_profissao_autor(texto):
+    """
+    Extrai a profissao do autor do trecho de qualificacao (ver
+    RE_TRECHO_QUALIFICACAO), removendo o segmento de estado civil se
+    vier junto. So procura nos primeiros MAX_PARAGRAFOS_QUALIFICACAO
+    paragrafos (mesma razao da extracao de endereco: evita pegar texto de
+    jurisprudencia mais adiante no documento). Retorna None se a minuta
+    nao mencionar profissao nenhuma - NUNCA inventa/adivinha.
+    """
+    paragrafos = _dividir_paragrafos(texto) or [re.sub(r"\s+", " ", texto).strip()]
+    for paragrafo in paragrafos[:MAX_PARAGRAFOS_QUALIFICACAO]:
+        m = RE_TRECHO_QUALIFICACAO.search(paragrafo)
+        if not m:
+            continue
+        segmentos = [s.strip(" .") for s in m.group(1).split(",")]
+        profissao_partes = [s for s in segmentos if s and not RE_ESTADO_CIVIL_SEGMENTO.match(s)]
+        if profissao_partes:
+            return ", ".join(profissao_partes)
+        return None
+    return None
+
+
+def extrair_rg_autor(texto):
+    """
+    Extrai numero e orgao emissor do RG do autor, se a minuta citar
+    ("documento de identidade nº ..."). Muitas minutas so citam CNH (nao e
+    RG) ou so o CPF - nesses casos retorna (None, None), NUNCA inventa.
+    So procura nos primeiros MAX_PARAGRAFOS_QUALIFICACAO paragrafos.
+    """
+    paragrafos = _dividir_paragrafos(texto) or [re.sub(r"\s+", " ", texto).strip()]
+    for paragrafo in paragrafos[:MAX_PARAGRAFOS_QUALIFICACAO]:
+        m = RE_RG_AUTOR.search(paragrafo)
+        if m:
+            numero = m.group(1).strip(" .")
+            orgao = m.group(2).strip() if m.group(2) else None
+            return numero, orgao
+    return None, None
+
+
+# Sexo do autor pela concordancia gramatical do adjetivo 'brasileiro'/
+# 'brasileira' na qualificacao - FATO OBJETIVO do proprio texto legal
+# (nao e suposicao por nome proprio, que pode falhar/ser ambiguo) -
+# confirmado ao vivo em 2026-08-02 (eproc-TJMG, cliente Darmiton Rogerio
+# Almeida Conrado: minuta dizia "..., brasileiro, casado, autônomo,...").
+# Usado pra preencher o combo obrigatorio 'Sexo' do Cadastro de Pessoa
+# Fisica do eproc quando a integracao automatica por CPF nao traz ele
+# sozinha (ver eproc_peticionar._preencher_cadastro_pessoa_fisica) -
+# NUNCA usa Raca/Etnia/Orientacao Sexual/Identidade de Genero como base
+# (esses continuam sempre "Nao Declarado", nunca extraidos/adivinhados).
+RE_SEXO_AUTOR = re.compile(r"\bbrasileir([oa])\b", re.IGNORECASE)
+
+
+def extrair_sexo_autor(texto):
+    """
+    Retorna 'M'/'F' (mesmos valores do <select id=selSexo> do eproc) pela
+    concordancia de 'brasileiro'/'brasileira' nos primeiros
+    MAX_PARAGRAFOS_QUALIFICACAO paragrafos, ou None se nao encontrar
+    nenhuma das duas formas (nunca adivinha por outro criterio).
+    """
+    paragrafos = _dividir_paragrafos(texto) or [re.sub(r"\s+", " ", texto).strip()]
+    for paragrafo in paragrafos[:MAX_PARAGRAFOS_QUALIFICACAO]:
+        m = RE_SEXO_AUTOR.search(paragrafo)
+        if m:
+            return "M" if m.group(1).lower() == "o" else "F"
+    return None
+
+
+def ler_paragrafos(caminho_docx):
+    doc = docx.Document(caminho_docx)
+    return [p.text for p in doc.paragraphs if p.text.strip()]
+
+
+# O paragrafo de qualificacao do cliente (nome, CPF, endereco) fica tipicamente
+# entre o 2o e 3o paragrafo da peticao/minuta (logo apos o enderecamento ao juizo,
+# antes do corpo da causa). So procura "residente e domiciliado" nos primeiros
+# paragrafos do documento - nunca no documento inteiro - porque um PDF final de
+# peticao tem paginas de jurisprudencia/precedentes depois, muitas vezes citando
+# Cidade/UF de OUTROS estados (ex: "Comarca de Porto Alegre/RS"); se a busca
+# vasculhasse o texto todo, acabava pegando essas citacoes em vez do endereco
+# real do cliente.
+MAX_PARAGRAFOS_QUALIFICACAO = 6
+
+
+def _dividir_paragrafos(texto):
+    """
+    Divide um bloco de texto em paragrafos por linha(s) em branco. Funciona tanto
+    para o texto de um DOCX (chamada com um paragrafo isolado - vira uma lista de
+    1 item) quanto para o texto concatenado de um PDF (varios paragrafos reais,
+    separados por linha em branco na maioria dos templates de peticao).
+    """
+    brutos = re.split(r"\n\s*\n+", texto.replace("\r\n", "\n").replace("\r", "\n"))
+    return [re.sub(r"\s+", " ", p).strip() for p in brutos if p.strip()]
+
+
+# Reu (pessoa juridica) - "NOME LTDA., pessoa juridica de direito privado
+# inscrita no CNPJ nº XX.XXX.XXX/XXXX-XX, com sede na Rua ..., nº NUM,
+# BAIRRO, CIDADE/UF, CEP XXXXX-XXX" - confirmado ao vivo em 2026-08-01
+# (cliente Maykson Willams dos Santos de Oliveira, reu Kaizen Gaming Brasil
+# Ltda./TJSC). So usado quando o CNPJ AINDA NAO esta cadastrado na base do
+# eproc e a consulta cai na tela de Cadastro de Pessoa Juridica (ver
+# eproc_peticionar._consultar_e_incluir_parte) - a maioria dos reus
+# recorrentes (grandes operadoras) ja esta cadastrada e nunca passa por
+# essa tela. O trecho do endereco e capturado ate a proxima ocorrencia de
+# "CEP ####-###" (em vez de tentar achar o fim da frase, que se confunde
+# com abreviacoes tipo "Dra." no meio do logradouro).
+RE_REU_PJ = re.compile(
+    r"([A-ZÀ-Ú][A-ZÀ-Ú0-9&'\.\-\s]{2,100}?)\s*,\s*pessoa\s+jur[íi]dica\s+de\s+direito\s+privado[^.]{0,120}?"
+    r"CNPJ\s*n[ºo°]\.?\s*(\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2})"
+    r"(?:[^.]{0,300}?com\s+sede\s+n[ao]\s+(.*?CEP\s*\d{2}\.?\d{3}-?\d{3}))?",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def extrair_dados_reus(texto, cnpjs_reus):
+    """
+    Pra cada CNPJ em 'cnpjs_reus', procura a razao social e o endereco da
+    empresa re no texto da minuta (ver RE_REU_PJ) - usado SO se a consulta
+    do CNPJ cair na tela de Cadastro de Pessoa Juridica do eproc (CNPJ
+    ainda nao cadastrado na base), pra preencher CEP/numero do endereco
+    (ver eproc_peticionar._incluir_endereco_pessoa). Retorna dict {cnpj:
+    {"razao_social", "cep", "numero_endereco", "logradouro", "bairro",
+    "cidade", "uf"}} - qualquer campo nao encontrado fica None, nunca
+    inventa.
+
+    'logradouro': adicionado em 2026-08-02 depois de um BUG REAL ao vivo
+    (eproc-TJSP, reu 'IDEALIZE MATERIAIS PARA CONSTRUCAO LTDA', CEP
+    85930-000/Nova Santa Rosa-PR) - a suposicao antiga era que a busca
+    automatica por CEP do eproc (buscarCEP()) SEMPRE preenchia Logradouro
+    sozinha, entao essa funcao nunca extraia o nome da rua. Pra esse CEP
+    (cidade pequena/rural) a busca automatica NAO resolveu nada, travando
+    com o alert() nativo "Informe o logradouro do endereço" - agora
+    'logradouro' e o PRIMEIRO segmento (separado por virgula) do trecho de
+    endereco, antes do numero (ex.: "Santo Cristo, nº 1.137, Centro, Nova
+    Santa Rosa/PR" -> logradouro='Santo Cristo') - serve de fallback
+    manual quando buscarCEP() nao resolve (ver
+    eproc_peticionar._incluir_endereco_pessoa).
+    """
+    resultado = {
+        cnpj: {
+            "razao_social": None, "cep": None, "numero_endereco": None,
+            "logradouro": None, "bairro": None, "cidade": None, "uf": None,
+        }
+        for cnpj in cnpjs_reus
+    }
+
+    for m in RE_REU_PJ.finditer(texto):
+        cnpj = m.group(2)
+        if cnpj not in resultado:
+            continue
+
+        resultado[cnpj]["razao_social"] = re.sub(r"\s+", " ", m.group(1)).strip(" ,.")
+
+        trecho_sede = m.group(3)
+        if not trecho_sede:
+            continue
+        trecho_sede = re.sub(r"\s+", " ", trecho_sede).strip(" ,.")
+
+        m_cep = RE_CEP.search(trecho_sede)
+        if m_cep:
+            resultado[cnpj]["cep"] = m_cep.group(1)
+
+        m_numero = RE_NUMERO_ENDERECO.search(trecho_sede)
+        if m_numero:
+            resultado[cnpj]["numero_endereco"] = m_numero.group(1)
+
+        candidatos = list(RE_CIDADE_UF.finditer(trecho_sede))
+        if candidatos:
+            ultimo = candidatos[-1]
+            resultado[cnpj]["cidade"] = ultimo.group(1).strip()
+            resultado[cnpj]["uf"] = ultimo.group(2).upper()
+            segmentos_antes = [s.strip(" .") for s in trecho_sede[:ultimo.start()].split(",")]
+            segmentos_antes = [s for s in segmentos_antes if s]
+            if segmentos_antes:
+                resultado[cnpj]["logradouro"] = segmentos_antes[0]
+                resultado[cnpj]["bairro"] = re.sub(r"^bairro\s+", "", segmentos_antes[-1], flags=re.IGNORECASE).strip()
+
+    return resultado
+
+
+def extrair_endereco_e_uf_de_texto(texto):
+    """
+    Aplica a mesma heuristica de regex (usada tanto para DOCX quanto PDF) sobre
+    um unico bloco de texto ja extraido. Retorna dict:
+      {"trecho_endereco": str ou None, "cidade": str ou None, "uf": str ou None,
+       "logradouro": str ou None, "bairro": str ou None, "cep": str ou None,
+       "numero": str ou None}
+
+    'bairro': o segmento (separado por virgula) imediatamente ANTES da
+    cidade/UF dentro do trecho de endereco (ex.: "..., Cachambi, Rio de
+    Janeiro/RJ" -> bairro='Cachambi'; "..., bairro Centro, Davinópolis/MA"
+    -> bairro='Centro', removendo o prefixo "bairro" se vier explicito).
+    Usado como fallback pra achar a Localidade Judicial em comarcas
+    (ex.: Rio de Janeiro capital) onde os Foruns Regionais sao nomeados
+    por bairro, mas a minuta NAO menciona o Foro/Regional no cabecalho
+    (ver eproc_peticionar.preencher_etapa1) - nunca inventa, None se nao
+    conseguir isolar um segmento com letras de verdade antes da cidade.
+
+    'logradouro': adicionado em 2026-08-02 (ver extrair_dados_reus, mesmo
+    bug/motivo pro lado do reu) - o PRIMEIRO segmento (separado por
+    virgula) do trecho de endereco, antes do numero (ex.: "Rua das Flores,
+    nº 123, Centro, Cidade/UF" -> logradouro='Rua das Flores'). Fallback
+    manual pra quando a busca automatica por CEP do eproc (buscarCEP())
+    nao resolve o endereco sozinha (comum em cidades pequenas/rurais) -
+    ver eproc_peticionar._incluir_endereco_pessoa.
+
+    'cep'/'numero': usados pra INCLUIR o endereco na tela de Cadastro de
+    Pessoa Fisica do eproc quando o CPF nao esta cadastrado (ver
+    eproc_peticionar._incluir_endereco_pessoa_fisica) - o CEP aciona a
+    busca automatica do proprio site do eproc (preenche Logradouro/
+    Bairro/Cidade sozinho), so falta o numero do imovel.
+    """
+    resultado = {
+        "trecho_endereco": None, "cidade": None, "uf": None,
+        "logradouro": None, "bairro": None, "cep": None, "numero": None,
+    }
+
+    paragrafos = _dividir_paragrafos(texto) or [re.sub(r"\s+", " ", texto).strip()]
+
+    for paragrafo in paragrafos[:MAX_PARAGRAFOS_QUALIFICACAO]:
+        m = RE_TRECHO_ENDERECO.search(paragrafo)
+        if not m:
+            continue
+
+        trecho = m.group(1).strip(" ,.")
+        resultado["trecho_endereco"] = trecho
+
+        m_cep = RE_CEP.search(trecho) or RE_CEP.search(paragrafo)
+        if m_cep:
+            resultado["cep"] = m_cep.group(1)
+
+        m_numero = RE_NUMERO_ENDERECO.search(trecho)
+        if m_numero:
+            resultado["numero"] = m_numero.group(1)
+
+        # Cidade/UF dentro do trecho capturado (sigla de 2 letras); se nao
+        # achar, tenta o UF por EXTENSO (ex.: 'Davinópolis — Maranhão') -
+        # AINDA dentro do trecho, nunca no paragrafo inteiro (evita pegar
+        # boilerplate tipo 'OAB/SP' do cabecalho do escritorio). So se
+        # NENHum dos dois achar dentro do trecho, cai pro paragrafo
+        # inteiro como ultimo recurso (comportamento antigo).
+        candidatos = list(RE_CIDADE_UF.finditer(trecho))
+        fonte = trecho
+        pos_inicio_cidade = None
+        cidade_extenso, uf_extenso, pos_extenso = _extrair_cidade_uf_extenso(trecho) if not candidatos else (None, None, None)
+
+        if not candidatos and not cidade_extenso:
+            candidatos = list(RE_CIDADE_UF.finditer(paragrafo))
+            fonte = paragrafo
+
+        if cidade_extenso:
+            resultado["cidade"] = cidade_extenso
+            resultado["uf"] = uf_extenso
+            pos_inicio_cidade = pos_extenso
+        elif candidatos:
+            ultimo = candidatos[-1]  # a cidade/UF normalmente aparece por ultimo, perto do telefone
+            resultado["cidade"] = ultimo.group(1).strip()
+            resultado["uf"] = ultimo.group(2).upper()
+            pos_inicio_cidade = ultimo.start()
+
+        if pos_inicio_cidade is not None:
+            segmentos_antes = [s.strip(" .") for s in fonte[:pos_inicio_cidade].split(",")]
+            segmentos_antes = [s for s in segmentos_antes if s]
+            if segmentos_antes:
+                logradouro_bruto = segmentos_antes[0]
+                if logradouro_bruto and re.search(r"[A-Za-zÀ-ú]", logradouro_bruto):
+                    resultado["logradouro"] = logradouro_bruto
+
+                bairro_bruto = re.sub(r"^bairro\s+", "", segmentos_antes[-1], flags=re.IGNORECASE).strip()
+                if bairro_bruto and re.search(r"[A-Za-zÀ-ú]", bairro_bruto):
+                    resultado["bairro"] = bairro_bruto
+
+        break
+
+    return resultado
+
+
+def extrair_endereco_e_uf(caminho_docx):
+    """
+    Le um DOCX paragrafo por paragrafo (usa so a primeira ocorrencia de
+    "residente e domiciliado" no documento). Retorna dict com "paragrafo_origem"
+    a mais que extrair_endereco_e_uf_de_texto (indice do paragrafo onde achou).
+    """
+    paragrafos = ler_paragrafos(caminho_docx)
+
+    for idx, texto in enumerate(paragrafos):
+        resultado = extrair_endereco_e_uf_de_texto(texto)
+        if resultado["trecho_endereco"] is not None:
+            resultado["paragrafo_origem"] = idx
+            return resultado
+
+    return {"trecho_endereco": None, "cidade": None, "uf": None, "paragrafo_origem": None}
+
+
+def extrair_endereco_e_uf_pdf(caminho_pdf):
+    """Le todo o texto do PDF (todas as paginas) e aplica a mesma heuristica de endereco/UF."""
+    import verificar_pdf
+
+    texto = verificar_pdf.extrair_texto(caminho_pdf)
+    return extrair_endereco_e_uf_de_texto(texto)
+
+
+def extrair_valor_causa(texto):
+    """
+    Extrai o valor da causa (ex: "350.000,00") do texto da minuta, procurando
+    as expressoes "à causa" e "o valor de" proximas uma da outra e capturando
+    o numero apos o R$ que vem em seguida. Retorna None se nao encontrar.
+    """
+    m = RE_VALOR_CAUSA.search(texto)
+    return m.group(1) if m else None
+
+
+def extrair_foro_regional(texto):
+    """
+    Extrai do cabecalho da minuta o Foro/Regional (ex.: "CENTRAL",
+    "REGIONAL IX — VILA PRUDENTE" em SP, "REGIONAL DO MÉIER" no RJ) quando
+    a comarca da capital do estado tem essa distincao - retorna None se
+    nao encontrar (comarcas do interior costumam so ter "Vara Cível da
+    Comarca de <cidade>", sem Foro Regional/Central).
+    """
+    m = RE_FORO_REGIONAL.search(texto[:MAX_CARACTERES_CABECALHO])
+    if not m:
+        return None
+    return re.sub(r"\s+", " ", m.group(1)).strip().upper()
+
+
+def processar_arquivo(caminho_docx, catalogo_tj=None):
+    info = extrair_endereco_e_uf(caminho_docx)
+
+    if catalogo_tj is not None and info["uf"]:
+        info["tj"] = catalogo_tj.get(info["uf"])
+    else:
+        info["tj"] = None
+
+    return info
+
+
+def carregar_catalogo_tj(caminho_json=None):
+    if caminho_json is None:
+        caminho_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tj_catalog.json")
+    if not os.path.exists(caminho_json):
+        return {}
+    with open(caminho_json, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def salvar_catalogo_tj(catalogo, caminho_json=None):
+    """
+    Grava o dict inteiro de volta em tj_catalog.json (mesmo formato de
+    carregar_catalogo_tj) - usado pela tela de Configuracoes da GUI depois
+    que o usuario troca o site principal/fallback de alguma UF (ver
+    trocar_principal_fallback). Antes desta funcao, tj_catalog.json era um
+    arquivo so de leitura (editado a mao) - agora tambem pode ser
+    reescrito pela propria aplicacao.
+    """
+    if caminho_json is None:
+        caminho_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tj_catalog.json")
+    with open(caminho_json, "w", encoding="utf-8") as f:
+        json.dump(catalogo, f, ensure_ascii=False, indent=2)
+
+
+def trocar_principal_fallback(catalogo, uf):
+    """
+    Troca 'sistema'/'url_login_advogado' com 'sistema_fallback'/
+    'url_login_fallback' de uma UF - o que era fallback vira o principal e
+    vice-versa (mutacao in-place do dict 'catalogo'). Nao faz nada e
+    devolve False se essa UF nao existir no catalogo ou nao tiver um
+    fallback cadastrado (nunca inventa um fallback vazio).
+    """
+    entrada = catalogo.get(uf)
+    if not entrada or not entrada.get("sistema_fallback") or not entrada.get("url_login_fallback"):
+        return False
+    entrada["sistema"], entrada["sistema_fallback"] = entrada["sistema_fallback"], entrada["sistema"]
+    entrada["url_login_advogado"], entrada["url_login_fallback"] = (
+        entrada["url_login_fallback"],
+        entrada["url_login_advogado"],
+    )
+    return True
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print("Uso: python extrair_endereco.py <caminho_para_docx>")
+        sys.exit(1)
+
+    caminho = sys.argv[1]
+    catalogo = carregar_catalogo_tj()
+    resultado = processar_arquivo(caminho, catalogo)
+
+    print(json.dumps(resultado, ensure_ascii=False, indent=2))

@@ -1,0 +1,24 @@
+# Segredos/credenciais - nunca versionar.
+credentials/
+
+# Pastas de cliente baixadas do Google Drive (nome contem emoji de status +
+# "CONFERIDO"/"A CONFERIR"/etc, em qualquer lugar do nome, nao so no inicio)
+# - contem dados pessoais reais (CPF, CNPJ, endereco, valor da causa) em
+# PDFs/DOCX/TXT (ex.: PROTOCOLADO.txt). NUNCA versionar.
+*CONFERIDO*/
+*DISTRIBU*/
+*INCONSISTENCIA*/
+*.docx
+*.pdf
+
+# Perfis de navegador Chrome usados pela automacao (Selenium/CDP) - contem
+# cookies/sessao autenticada de PJe, e-SAJ, WhatsApp Web etc. Nunca versionar.
+chrome_profile/
+chrome_profile_whatsapp/
+
+# Log de execucao - pode conter nomes/CPF de clientes processados.
+log.txt
+
+# Cache Python.
+__pycache__/
+*.pyc
