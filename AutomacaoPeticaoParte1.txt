@@ -467,6 +467,13 @@ ao clicar no botao configuracoes, faca
 
 2. Nao quero janela flutunte. Faca numa DIV lateral ao painel de botoes, no mesmo lugar onde fica o Memo escondido. Crie essa DIV e deixe ela invisivel. So aparece quando clicar no botao Configuracoes e Some e volta para a tela principalk quando clicar em Salvar
 ---------------------------------------------------------------------------------------------
-
-
-
+preenchi alguns dados e vi que o Rogerio eh realmente no eSAJ TJ AL (anexo 1). Vou te passar o seguinte passo a passo
+1. apos o certificado, vai entrar na tela do anexo 2, procura o botao OK <id=confirmarDados> e clica
+2. apos, vai aparecer a tela do anexo 3, um painel escrito Peticionamento Eletrônico. <div class=class="text-xs text-neutral-400">. clica nele
+3. apos, vai aparecer a tela do anexo 4, um painel escrito Peticionamento Eletrônico de 1o grau <div class=class="text-xs text-neutral-400">. clica nele
+4. apos, vai aparecer a tela do anexo 5, um painel escrito Peticionamento Eletrônico de 1o grau NOVAMENTE, clica de novo <h3 class="card-title text-sm font-bold leading-tight">. clica nele
+5. apos, vai aparecer a tela do anexo 6, finalmente a cara do eSAJ igual a do TJSP. Dai pode comecar a trabalhar normnal
+---------------------------------------------------------------------------------------------
+eu vou usar todo o seu conhecimento adquirido para programar o proijeto VitorBOT no laptop. Quero que vc pegue todo o seu conhecinmento adquirido em todas as janelas de context ate agora e crie uma memoria, um JSON ou TXT e grave na pasta do projeto.
+vou subir seu conhecimento sobre o projeto a partir dessde JSON/TXT la no laptop
+---------------------------------------------------------------------------------------------

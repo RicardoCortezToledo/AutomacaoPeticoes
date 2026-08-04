@@ -112,11 +112,22 @@ def perguntar_fallback(pergunta, tem_fallback=True, nome_fallback=None):
     funcao por uma versao que mostra um UNICO dialogo nativo (nunca dois
     dialogos diferentes pro mesmo tipo de decisao), de forma thread-safe.
     """
+    if nome_fallback == "__PROXIMO__":
+        resposta = input(f"{pergunta} (M=Manual / T=Tentar Novamente / N=Próximo Cliente / X=Sair) ").strip().upper()
+        if resposta == "T":
+            return "retry"
+        if resposta == "N":
+            return "proximo"
+        if resposta == "X":
+            return "sair"
+        return "manual"
     rotulo_fallback = f"F=Abrir {nome_fallback}" if nome_fallback else "F=Fallback"
-    opcoes = f"M=Manual / {rotulo_fallback} / P=Pular / X=Sair" if tem_fallback else "M=Manual / P=Pular / X=Sair"
+    opcoes = f"M=Manual / T=Tentar / {rotulo_fallback} / P=Pular / X=Sair" if tem_fallback else "M=Manual / T=Tentar / P=Pular / X=Sair"
     resposta = input(f"{pergunta} ({opcoes}) ").strip().upper()
     if resposta == "M":
         return "manual"
+    if resposta == "T":
+        return "retry"
     if resposta == "F" and tem_fallback:
         return "fallback"
     if resposta == "X":
@@ -124,14 +135,18 @@ def perguntar_fallback(pergunta, tem_fallback=True, nome_fallback=None):
     return "pular"
 
 
-def aguardar_retomada_manual(log_fn):
+def aguardar_retomada_manual(log_fn, permitir_proximo=False):
     """
     Bloqueia (via console) ate o advogado sinalizar que terminou a acao
     manual - ver eproc_peticionar.aguardar_retomada_manual (esta funcao a
     substitui, propagada em main()). A GUI substitui por uma espera real
     ligada ao botao 'Voltar para o Robo'.
     """
+    if permitir_proximo:
+        resposta = input("ENTER=retomar cliente atual / P=proximo cliente: ").strip().upper()
+        return "proximo" if resposta == "P" else "retomar"
     input("Pressione ENTER quando quiser retomar o robo... ")
+    return "retomar"
 
 
 # Hooks opcionais que a GUI (AutomacaoPeticoesGoogleDrive.py) substitui pra
@@ -388,7 +403,11 @@ def passo4b_limpar_pastas_distribuidas_no_drive(servico, clientes_folder_id):
     # aplicada em passo4_baixar_pastas_conferido - ver comentario la pra detalhes
     # da colisao real com "(NAO DISTRIBUIR - desistencia ...)".
     distribuidas_drive = [
-        f for f in todas if "DISTRIBUIDO" in verificar_minuta._sem_acento(f["name"]).upper()
+        f for f in todas
+        if re.search(
+            r"\bDISTRIBUIDO\b",
+            verificar_minuta._sem_acento(f["name"]).upper(),
+        )
     ]
 
     if not distribuidas_drive:
@@ -408,19 +427,13 @@ def passo4b_limpar_pastas_distribuidas_no_drive(servico, clientes_folder_id):
                 continue
 
             log(
-                f"  OK: '{pasta_drive['name']}' ja consta como DISTRIBUIDO no Drive - removeria a pasta local "
+                f"  OK: '{pasta_drive['name']}' ja consta como DISTRIBUIDO no Drive - removendo a pasta local "
                 f"desatualizada '{nome_local}' (nao e mais necessaria)."
             )
-            # DESLIGADO TEMPORARIAMENTE (pedido explicito do usuario, 2026-08-02):
-            # esse shutil.rmtree apagou de verdade a pasta local do Jose Carlos
-            # Duarte Aureliano, que tinha sido rebaixada manualmente pra
-            # reprocessar um protocolo feito no Juizado Especial por engano - a
-            # pasta do Drive foi renomeada pra "... (NÃO DISTRIBUIR - desistencia
-            # do proc. ...)", que TAMBEM bate no filtro de "DISTRIBU" (colisao
-            # entre 'DISTRIBUIDO' e 'NAO DISTRIBUIR', sentidos opostos, mesma
-            # substring). Comentado por pedido do usuario ate ele confirmar que
-            # pode religar - NAO reativar sem confirmar com o usuario antes.
-            # shutil.rmtree(caminho_local)
+            # A remocao foi religada em 2026-08-03 com autorizacao do usuario.
+            # O filtro acima exige a palavra completa "DISTRIBUIDO"; portanto,
+            # nomes como "NAO DISTRIBUIR" nao entram nesta rotina.
+            shutil.rmtree(caminho_local)
             removidas += 1
 
     if removidas == 0:

@@ -14,12 +14,12 @@
     "uf": "AL",
     "estado": "Alagoas",
     "tribunal": "Tribunal de Justiça do Estado de Alagoas",
-    "sistema": "eproc",
-    "url_login_advogado": "https://eproc1g.tjal.jus.br/",
-    "sistema_fallback": "e-SAJ",
-    "url_login_fallback": "https://www2.tjal.jus.br/sajcas/login?service=https%3A%2F%2Fwww2.tjal.jus.br%2Fpetpg%2Fj_spring_cas_security_check",
-    "observacoes": "ATUALIZADO em 27/07/2026 (pesquisa web, NÃO testado ao vivo): TJAL migrou do e-SAJ pro eproc (acordo de cooperação técnica com TRF4/TJRS/TJTO). Aplicar regra de fallback: se o formulário não carregar dados pra comarca/competência do caso, usar o e-SAJ (fallback, dados antigos preservados abaixo).",
-    "confianca": "media"
+    "sistema": "e-SAJ",
+    "url_login_advogado": "https://www2.tjal.jus.br/sajcas/login?service=https%3A%2F%2Fwww2.tjal.jus.br%2Fpetpg%2Fj_spring_cas_security_check",
+    "sistema_fallback": "eproc",
+    "url_login_fallback": "https://eproc1g.tjal.jus.br/",
+    "observacoes": "CONFIRMADO AO VIVO em 03/08/2026 (cliente Rogério Francisco Barbosa de Lins, Maceió, rito ordinário, valor R$1.138.810,20): no eproc-TJAL, tela 'Peticionamento Eletrônico (1 de 5)', o combo 'Área' só mostra o placeholder '-- Selecione uma área --', sem NENHUMA opção de Cível - trava o cadastro. Pesquisa web confirmou a causa: a implantação do eproc no TJAL é por etapas desde dez/2025 (começou em Coruripe) e em Maceió, até agora, SÓ os Juizados Especiais migraram (1º Juizado Especial Cível em 20/07/2026, 3º Juizado em 03/07/2026) - a Vara Cível comum (rito ordinário, que é o nosso caso padrão de ludopatia, sempre acima do teto de Juizado Especial) AINDA NÃO foi migrada pra Maceió. Regra prática: pra casos de rito ordinário na comarca de Maceió, ir direto pro e-SAJ (fallback), nem tentar o eproc primeiro - só revisitar essa regra se/quando a Vara Cível comum de Maceió for anunciada no eproc. Comarcas do interior podem estar em estágio diferente (não verificado).",
+    "confianca": "alta"
   },
   "AM": {
     "uf": "AM",

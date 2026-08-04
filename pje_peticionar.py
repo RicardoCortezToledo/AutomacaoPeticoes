@@ -54,14 +54,143 @@ def url_novo_processo(url_login_advogado):
     return f"{base}/Processo/cadastrar.seam?newInstance=true"
 
 
-def abrir_novo_processo(driver, url_login_advogado, log=print, timeout=20):
+def _clicar_resiliente_por_xpath(driver, xpath, descricao, log, timeout=15):
+    """Clica relocalizando o elemento e alternando clique nativo/JS."""
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            elemento = WebDriverWait(driver, timeout).until(
+                EC.element_to_be_clickable((By.XPATH, xpath))
+            )
+            try:
+                elemento.click()
+            except Exception:
+                driver.execute_script(
+                    "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();",
+                    elemento,
+                )
+            log(f"  OK: {descricao}.")
+            return True
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"  AVISO: nao consegui {descricao} (tentativa {tentativa}/3): "
+                f"{eproc_peticionar._mensagem_curta(e)}"
+            )
+            time.sleep(1.5 * tentativa)
+    raise RuntimeError(
+        f"PAROU: falha ao {descricao} apos 3 tentativas: "
+        f"{eproc_peticionar._mensagem_curta(ultimo_erro)}"
+    )
+
+
+def _preparar_tjma_e_abrir_novo_processo(driver, log=print, timeout=20):
+    """Percorre Quadro de avisos -> Painel do Usuário -> Novo Processo.
+
+    Fluxo confirmado pelo usuario no PJe-TJMA em 2026-08-03. O acesso
+    direto a ``Processo/cadastrar.seam`` nao e usado nesse tribunal.
+    """
+    seletor_materia = "select[id$=':areaDireitoCombo']"
+    if driver.find_elements(By.CSS_SELECTOR, seletor_materia):
+        return
+
+    if "QuadroAviso/" in driver.current_url or "quadro de avisos" in driver.title.lower():
+        # Toast/modal "Certificado próximo de expirar". O componente pode
+        # variar de classe, então ancora no texto e procura o controle X
+        # dentro do menor container visual que o contém.
+        fechou = False
+        for tentativa in range(1, 4):
+            try:
+                fechou = bool(driver.execute_script(
+                    """
+                    const norm = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+                    const encontrados = [...document.querySelectorAll('body *')]
+                      .filter(e => norm(e.textContent).includes('certificado proximo de expirar'))
+                      .sort((a,b) => (a.getBoundingClientRect().width*a.getBoundingClientRect().height) -
+                                     (b.getBoundingClientRect().width*b.getBoundingClientRect().height));
+                    const titulo = encontrados[0];
+                    if (!titulo) return true;
+                    let caixa = titulo;
+                    for (let nivel=0; nivel<8 && caixa; nivel++, caixa=caixa.parentElement) {
+                      const candidatos = [...caixa.querySelectorAll('button,a,[role=button],span')];
+                      const fechar = candidatos.find(e => {
+                        const t = norm(e.innerText || e.getAttribute('aria-label') || e.getAttribute('title'));
+                        const c = norm(e.className);
+                        return t === 'x' || t === '×' || t.includes('fechar') || t.includes('close') || c.includes('close');
+                      });
+                      if (fechar) { fechar.click(); return true; }
+                    }
+                    return false;
+                    """
+                ))
+                if fechou:
+                    WebDriverWait(driver, 8).until_not(
+                        lambda d: "certificado próximo de expirar" in d.find_element(By.TAG_NAME, "body").text.lower()
+                    )
+                    log("  OK: aviso 'Certificado próximo de expirar' fechado pelo X.")
+                    break
+            except Exception as e:
+                log(f"  AVISO: X do aviso do TJMA ainda nao fechou (tentativa {tentativa}/3): {eproc_peticionar._mensagem_curta(e)}")
+            time.sleep(1.5 * tentativa)
+        if not fechou:
+            raise RuntimeError("PAROU: nao consegui fechar o aviso de certificado do PJe-TJMA apos 3 tentativas.")
+
+        _clicar_resiliente_por_xpath(
+            driver,
+            "//button[contains(normalize-space(.),'PAINEL DO USUÁRIO')]"
+            " | //a[contains(normalize-space(.),'PAINEL DO USUÁRIO')]"
+            " | //input[contains(@value,'PAINEL DO USUÁRIO')]",
+            "clicar em 'Painel do Usuário' no TJMA",
+            log,
+            timeout,
+        )
+        WebDriverWait(driver, timeout).until(
+            lambda d: "QuadroAviso/" not in d.current_url
+        )
+
+    handles_antes = set(driver.window_handles)
+    xpath_novo = (
+        "//a[contains(translate(normalize-space(.),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ'),'NOVO PROCESSO')]"
+        " | //button[contains(translate(normalize-space(.),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ'),'NOVO PROCESSO')]"
+        " | //*[@role='menuitem'][contains(translate(normalize-space(.),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ'),'NOVO PROCESSO')]"
+    )
+    try:
+        _clicar_resiliente_por_xpath(driver, xpath_novo, "clicar no menu 'Novo Processo' do TJMA", log, 8)
+    except Exception:
+        # Se o item estiver recolhido, abre o menu hamburguer e tenta de novo.
+        _clicar_resiliente_por_xpath(
+            driver,
+            "//button[contains(@class,'navbar-toggle') or contains(@aria-label,'Menu')]"
+            " | //a[contains(@title,'Menu')] | //*[(self::button or self::a) and .//*[contains(@class,'fa-bars')]]",
+            "abrir o menu do PJe-TJMA",
+            log,
+            8,
+        )
+        _clicar_resiliente_por_xpath(driver, xpath_novo, "clicar no menu 'Novo Processo' do TJMA", log, timeout)
+
+    WebDriverWait(driver, timeout).until(
+        lambda d: len(set(d.window_handles) - handles_antes) > 0
+        or bool(d.find_elements(By.CSS_SELECTOR, seletor_materia))
+    )
+    novos = list(set(driver.window_handles) - handles_antes)
+    if novos:
+        driver.switch_to.window(novos[-1])
+    WebDriverWait(driver, timeout).until(
+        EC.presence_of_element_located((By.CSS_SELECTOR, seletor_materia))
+    )
+
+
+def abrir_novo_processo(driver, url_login_advogado, uf=None, log=print, timeout=20):
     """
     A partir de uma sessao do PJe ja autenticada (advogado logado no Painel
     do Advogado), navega direto para a tela "Cadastro de processo" e espera
     o campo 'Materia' (primeiro da cascata Materia -> Jurisdicao -> Classe
     judicial) aparecer, confirmando que a tela carregou.
     """
-    driver.get(url_novo_processo(url_login_advogado))
+    if (uf or "").upper() == "MA":
+        _preparar_tjma_e_abrir_novo_processo(driver, log=log, timeout=timeout)
+    else:
+        driver.get(url_novo_processo(url_login_advogado))
 
     WebDriverWait(driver, timeout).until(
         EC.presence_of_element_located((By.CSS_SELECTOR, "select[id$=':areaDireitoCombo']"))
@@ -358,13 +487,64 @@ def _aguardar_select_populado(driver, css_selector, log, nome_campo, timeout=15,
             return False
         return el if len(Select(el).options) >= min_opcoes else False
 
-    try:
-        return WebDriverWait(driver, timeout).until(_pronto)
-    except Exception:
-        raise RuntimeError(
-            f"PAROU: combo '{nome_campo}' nao populou opcoes a tempo (ficou so com o "
-            "placeholder 'Selecione') - conferir manualmente."
-        )
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            return WebDriverWait(driver, timeout + (tentativa - 1) * 5).until(_pronto)
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"  AVISO: combo '{nome_campo}' ainda nao populou "
+                f"(tentativa {tentativa}/3) - aguardando o AJAX e relendo o elemento."
+            )
+            time.sleep(1.5 * tentativa)
+    raise RuntimeError(
+        f"PAROU: combo '{nome_campo}' nao populou opcoes apos 3 observacoes "
+        f"(ficou so com o placeholder 'Selecione'): {eproc_peticionar._mensagem_curta(ultimo_erro)}"
+    )
+
+
+def _selecionar_select_css_resiliente(
+    driver, css_selector, texto, log, nome_campo, timeout=15, min_opcoes=2
+):
+    """Relocaliza e seleciona um combo PJe ate 3 vezes.
+
+    Alguns tribunais (TJMA confirmado em 2026-08-03) substituem o proprio
+    ``<select>`` durante o AJAX. A referencia pode ficar stale entre o fim
+    da espera e ``select_by_value``; por isso cada tentativa nasce do DOM.
+    """
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            if min_opcoes > 1:
+                elemento = _aguardar_select_populado(
+                    driver, css_selector, log, nome_campo, timeout=timeout, min_opcoes=min_opcoes
+                )
+            else:
+                elemento = WebDriverWait(driver, timeout).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, css_selector))
+                )
+            if _selecionar_texto_normalizado(elemento, texto, log, nome_campo):
+                return True
+            return False
+        except StaleElementReferenceException as e:
+            ultimo_erro = e
+            log(
+                f"  AVISO: combo '{nome_campo}' foi recriado pelo AJAX "
+                f"(tentativa {tentativa}/3) - relendo o DOM."
+            )
+            time.sleep(1.5 * tentativa)
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"  AVISO: falha transitória no combo '{nome_campo}' "
+                f"(tentativa {tentativa}/3): {eproc_peticionar._mensagem_curta(e)}"
+            )
+            time.sleep(1.5 * tentativa)
+    raise RuntimeError(
+        f"PAROU: combo '{nome_campo}' falhou apos 3 releituras: "
+        f"{eproc_peticionar._mensagem_curta(ultimo_erro)}"
+    )
 
 
 _CACHE_COMARCAS_PJE = {}
@@ -422,21 +602,19 @@ def preencher_dados_iniciais(driver, materia_texto, jurisdicao_texto, classe_tex
     Levanta RuntimeError com mensagem clara se nada bater - nunca segue
     com um valor errado/adivinhado.
     """
-    sel_materia_el = WebDriverWait(driver, timeout).until(
-        EC.presence_of_element_located((By.CSS_SELECTOR, "select[id$=':areaDireitoCombo']"))
-    )
-    if not _selecionar_texto_normalizado(sel_materia_el, materia_texto, log, "Materia"):
+    if not _selecionar_select_css_resiliente(
+        driver, "select[id$=':areaDireitoCombo']", materia_texto, log, "Materia", timeout, min_opcoes=1
+    ):
         raise RuntimeError(f"PAROU: nao consegui selecionar Materia '{materia_texto}' - preencher manualmente.")
     log(f"  OK: Materia = '{materia_texto}'.")
 
-    sel_jurisdicao_el = _aguardar_select_populado(
-        driver, "select[id$=':jurisdicaoCombo']", log, "Jurisdicao", timeout=timeout
-    )
     jurisdicao_usada = jurisdicao_texto
-    if not _selecionar_texto_normalizado(sel_jurisdicao_el, jurisdicao_texto, log, "Jurisdicao"):
+    if not _selecionar_select_css_resiliente(
+        driver, "select[id$=':jurisdicaoCombo']", jurisdicao_texto, log, "Jurisdicao", timeout
+    ):
         comarca_oficial = _carregar_comarcas_pje(uf).get(jurisdicao_texto)
-        if comarca_oficial and comarca_oficial != jurisdicao_texto and _selecionar_texto_normalizado(
-            sel_jurisdicao_el, comarca_oficial, log, "Jurisdicao"
+        if comarca_oficial and comarca_oficial != jurisdicao_texto and _selecionar_select_css_resiliente(
+            driver, "select[id$=':jurisdicaoCombo']", comarca_oficial, log, "Jurisdicao", timeout
         ):
             jurisdicao_usada = comarca_oficial
             log(f"  OK: '{jurisdicao_texto}' nao tem comarca propria - usada a comarca oficial "
@@ -446,10 +624,9 @@ def preencher_dados_iniciais(driver, materia_texto, jurisdicao_texto, classe_tex
     else:
         log(f"  OK: Jurisdicao = '{jurisdicao_usada}'.")
 
-    sel_classe_el = _aguardar_select_populado(
-        driver, "select[id$=':classeJudicialCombo']", log, "Classe judicial", timeout=timeout
-    )
-    if not _selecionar_texto_normalizado(sel_classe_el, classe_texto, log, "Classe judicial"):
+    if not _selecionar_select_css_resiliente(
+        driver, "select[id$=':classeJudicialCombo']", classe_texto, log, "Classe judicial", timeout
+    ):
         raise RuntimeError(f"PAROU: nao consegui selecionar Classe judicial '{classe_texto}' - preencher manualmente.")
     log(f"  OK: Classe judicial = '{classe_texto}'.")
     # Faltava esse sleep (so os 2 selects anteriores tinham) - confirmado ao
@@ -460,9 +637,35 @@ def preencher_dados_iniciais(driver, materia_texto, jurisdicao_texto, classe_tex
     # memoria 'pje_tjba_aprendizado').
     time.sleep(2)
 
-    driver.find_element(By.ID, "processoTrfForm:incluiProcessoButton").click()
-    time.sleep(2)
-    log(f"  OK: processo criado - {driver.current_url}")
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        # Se o clique anterior funcionou mas apenas a espera falhou, nao
+        # clica de novo: reconhece a URL de edicao e segue em seguranca.
+        if "Processo/update.seam" in driver.current_url:
+            log(f"  OK: processo criado - {driver.current_url}")
+            return
+        try:
+            botao = WebDriverWait(driver, timeout).until(
+                EC.element_to_be_clickable((By.ID, "processoTrfForm:incluiProcessoButton"))
+            )
+            try:
+                botao.click()
+            except (ElementClickInterceptedException, ElementNotInteractableException):
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'}); arguments[0].click();", botao)
+            WebDriverWait(driver, timeout).until(lambda d: "Processo/update.seam" in d.current_url)
+            log(f"  OK: processo criado - {driver.current_url}")
+            return
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"  AVISO: botao Incluir nao confirmou a criacao "
+                f"(tentativa {tentativa}/3): {eproc_peticionar._mensagem_curta(e)}"
+            )
+            time.sleep(1.5 * tentativa)
+    raise RuntimeError(
+        "PAROU: PJe nao confirmou a criacao do processo apos 3 tentativas: "
+        f"{eproc_peticionar._mensagem_curta(ultimo_erro)}"
+    )
 
 
 # ---------------------------------------------------------------------
@@ -849,20 +1052,29 @@ def adicionar_endereco_por_cep(driver, cep, numero, bairro=None, logradouro=None
     driver.execute_script("arguments[0].click();", linha_sugestao)
     time.sleep(1.5)
 
-    campo_bairro = driver.find_element(By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeBairro']")
+    # O clique na seta dispara AJAX e os campos aparecem antes de ficarem
+    # realmente interagiveis (TJPA: ElementNotInteractableException ao
+    # digitar imediatamente). Relocaliza e espera habilitacao real.
+    campo_bairro = WebDriverWait(driver, timeout).until(
+        EC.element_to_be_clickable((By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeBairro']"))
+    )
     if not campo_bairro.get_attribute("value") and bairro:
         campo_bairro.send_keys(bairro)
         log(f"  AVISO: CEP {cep} nao trouxe Bairro (comum em CEP generico de cidade pequena) - "
             f"preenchido manualmente com '{bairro}' (extraido da minuta).")
 
-    campo_logradouro = driver.find_element(By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeLogradouro']")
+    campo_logradouro = WebDriverWait(driver, timeout).until(
+        EC.element_to_be_clickable((By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeLogradouro']"))
+    )
     if not campo_logradouro.get_attribute("value") and logradouro:
         campo_logradouro.send_keys(logradouro)
         log(f"  AVISO: CEP {cep} nao trouxe Logradouro - preenchido manualmente com "
             f"'{logradouro}' (extraido da minuta).")
 
     if numero:
-        campo_numero = driver.find_element(By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconumeroEndereco']")
+        campo_numero = WebDriverWait(driver, timeout).until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconumeroEndereco']"))
+        )
         campo_numero.send_keys(str(numero))
 
     driver.find_element(By.XPATH, "//input[@value='Incluir']").click()
@@ -932,24 +1144,61 @@ def _adicionar_endereco_via_modal_pesquisa(driver, cep, numero, bairro, logradou
     pra HABILITADOS mas VAZIOS - preenchidos manualmente com os dados da
     minuta, mesmo fallback ja usado no fluxo de CEP inline.
     """
-    btn_pesquisar_cep = WebDriverWait(driver, timeout).until(
-        EC.presence_of_element_located((
-            By.XPATH,
-            "//a[contains(normalize-space(.),'PESQUISAR CEP')] | //button[contains(normalize-space(.),'PESQUISAR CEP')]",
-        ))
+    campos_modal_aberto = driver.find_elements(
+        By.XPATH, "//div[contains(@id,'mpSelecionadorFrom')]//input[@type='text']"
     )
-    driver.execute_script("arguments[0].click();", btn_pesquisar_cep)
-    time.sleep(1.5)
-
-    campo_busca = WebDriverWait(driver, timeout).until(
-        EC.visibility_of_element_located((By.XPATH, "//div[contains(@id,'mpSelecionadorFrom')]//input[@type='text']"))
-    )
+    campos_modal_aberto = [c for c in campos_modal_aberto if c.is_displayed()]
+    if campos_modal_aberto:
+        campo_busca = campos_modal_aberto[0]
+        log("  OK: modal 'PESQUISAR ENDEREÇO' ja estava aberto - retomando sem abrir outro.")
+    else:
+        btn_pesquisar_cep = WebDriverWait(driver, timeout).until(
+            EC.presence_of_element_located((
+                By.XPATH,
+                "//a[contains(normalize-space(.),'PESQUISAR CEP')] | //button[contains(normalize-space(.),'PESQUISAR CEP')]",
+            ))
+        )
+        driver.execute_script("arguments[0].click();", btn_pesquisar_cep)
+        campo_busca = WebDriverWait(driver, timeout).until(
+            EC.visibility_of_element_located((By.XPATH, "//div[contains(@id,'mpSelecionadorFrom')]//input[@type='text']"))
+        )
     campo_busca.clear()
     campo_busca.send_keys(re.sub(r"\D", "", cep))
 
-    form = campo_busca.find_element(By.XPATH, "ancestor::form[1]")
-    form.find_element(By.XPATH, ".//input[@value='Pesquisar']").click()
-    time.sleep(2.5)
+    # TJPA: o modal RichFaces e anexado fora do <form> do wizard; portanto
+    # o input nao possui ancestor::form (erro real de 2026-08-03). Escopa o
+    # clique pelo container do proprio modal, que existe nos dois layouts.
+    modal = campo_busca.find_element(
+        By.XPATH,
+        "ancestor::div[contains(@id,'mpSelecionadorFrom') or contains(@class,'rich-modalpanel')][1]",
+    )
+    ultimo_erro_pesquisa = None
+    for tentativa in range(1, 4):
+        try:
+            botao_pesquisar = modal.find_element(
+                By.XPATH,
+                ".//input[@value='Pesquisar'] | .//button[contains(normalize-space(.),'PESQUISAR')]",
+            )
+            try:
+                botao_pesquisar.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", botao_pesquisar)
+            WebDriverWait(driver, timeout).until(
+                lambda d: len(d.find_elements(By.CSS_SELECTOR, "a[id$=':Add']")) > 0
+            )
+            break
+        except Exception as e:
+            ultimo_erro_pesquisa = e
+            log(
+                f"  AVISO: pesquisa de endereco no modal TJPA falhou "
+                f"(tentativa {tentativa}/3) - relendo botao/resultados."
+            )
+            time.sleep(1.5 * tentativa)
+    else:
+        raise RuntimeError(
+            "PAROU: modal PESQUISAR ENDEREÇO nao retornou resultados apos 3 tentativas: "
+            f"{eproc_peticionar._mensagem_curta(ultimo_erro_pesquisa)}"
+        )
 
     links_add = driver.find_elements(By.CSS_SELECTOR, "a[id$=':Add']")
     if not links_add:

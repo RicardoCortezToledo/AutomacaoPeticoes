@@ -530,6 +530,14 @@ class AutomacaoDriveApp(ctk.CTk):
           - "Sair": interrompe TODO o processamento.
         """
         botoes = [("Resolver Manualmente", "manual", COLOR_ACCENT, COLOR_ACCENT_HOVER)]
+        if nome_fallback == "__PROXIMO__":
+            botoes.append(("Tentar Novamente", "retry", "#D97706", "#B45309"))
+            botoes.append(("Próximo Cliente", "proximo", COLOR_GREEN, COLOR_GREEN_HOVER))
+            botoes.append(("Sair", "sair", COLOR_RED, COLOR_RED_HOVER))
+            return self._dialogo_decisao(
+                "Cliente atual aguardando conclusão", pergunta, botoes, largura_botao=155
+            )
+        botoes.append(("Tentar Novamente", "retry", "#D97706", "#B45309"))
         if tem_fallback:
             rotulo = f"Abrir {nome_fallback}" if nome_fallback else "Abrir fallback"
             botoes.append((rotulo, "fallback", "#7c3aed", "#6d28d9"))
@@ -538,9 +546,10 @@ class AutomacaoDriveApp(ctk.CTk):
         return self._dialogo_decisao("Falha no preenchimento automatico", pergunta, botoes, largura_botao=150)
 
     def _clicou_voltar_robo(self):
+        self._resultado_retomada = "retomar"
         self._evento_voltar_robo.set()
 
-    def aguardar_retomada_manual(self, log_fn):
+    def aguardar_retomada_manual(self, log_fn, permitir_proximo=False):
         """
         Mostra o botao 'Voltar para o Robô' (topo do painel do Memo) e
         bloqueia a thread do pipeline ate o advogado clicar nele - so
@@ -550,10 +559,12 @@ class AutomacaoDriveApp(ctk.CTk):
         via self.after (Tkinter nao e thread-safe).
         """
         self._evento_voltar_robo = threading.Event()
+        self._resultado_retomada = None
         self.after(0, lambda: self.btn_voltar_robo.pack(side="top", fill="x", padx=20, pady=(15, 0)))
         self._evento_voltar_robo.wait()
         self.after(0, self.btn_voltar_robo.pack_forget)
-        log_fn("OK: 'Voltar para o Robô' clicado - retomando a automacao.")
+        log_fn("OK: 'Voltar para o Robô' clicado - relendo o cliente atual.")
+        return "retomar"
 
     def abrir_whatsapp(self):
         """

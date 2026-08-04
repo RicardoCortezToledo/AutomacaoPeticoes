@@ -15,9 +15,13 @@ credentials/
 # cookies/sessao autenticada de PJe, e-SAJ, WhatsApp Web etc. Nunca versionar.
 chrome_profile/
 chrome_profile_whatsapp/
+edge_profile/
 
 # Log de execucao - pode conter nomes/CPF de clientes processados.
 log.txt
+
+# Imagem gerada em runtime com nomes/pendencias reais de clientes.
+pendencias_clientes.png
 
 # Cache Python.
 __pycache__/

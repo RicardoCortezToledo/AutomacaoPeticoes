@@ -203,7 +203,7 @@ class ProcessamentoInterrompido(Exception):
     """
 
 
-def aguardar_retomada_manual(log_fn):
+def aguardar_retomada_manual(log_fn, permitir_proximo=False):
     """
     Bloqueia ate o advogado sinalizar que terminou de completar manualmente
     a etapa travada (escolheu "Resolver Manualmente" no unico dialogo de
@@ -212,7 +212,11 @@ def aguardar_retomada_manual(log_fn):
     (thread.Event) ligada ao botao 'Voltar para o Robo', que so aparece na
     tela nesse momento.
     """
+    if permitir_proximo:
+        resposta = input("ENTER=retomar cliente atual / P=proximo cliente: ").strip().upper()
+        return "proximo" if resposta == "P" else "retomar"
     input("Pressione ENTER quando quiser retomar o robo... ")
+    return "retomar"
 
 
 def detectar_etapa_atual(driver):
@@ -228,6 +232,14 @@ def detectar_etapa_atual(driver):
     for numero in (1, 2, 3, 4, 5):
         if f"{numero} de 5" in titulo:
             return numero
+    # Subpagina aberta a partir da etapa 3 quando o CPF/CNPJ ainda nao
+    # existe na base. Continua sendo parte da etapa 3, embora o titulo nao
+    # contenha "3 de 5" (confirmado no eProc-TJMG em 2026-08-03).
+    if (
+        "acao=pessoa_cadastrar" in driver.current_url.lower()
+        or "cadastro de pessoa" in driver.title.lower()
+    ):
+        return 3
     return None
 
 
@@ -244,7 +256,7 @@ def _mensagem_curta(excecao):
     return str(excecao).split("Stacktrace:")[0].strip()
 
 
-def _com_retry_stale(driver, descricao, funcao, tentativas=4, espera=0.5):
+def _com_retry_stale(driver, descricao, funcao, tentativas=4, espera=1.0):
     """
     Reexecuta 'funcao' (que deve fazer find_element + interagir, tudo de
     novo a cada chamada - NUNCA reusar um elemento ja localizado antes) se
@@ -266,18 +278,31 @@ def _com_retry_stale(driver, descricao, funcao, tentativas=4, espera=0.5):
     cedo demais - so espera um pouco e tenta de novo.
     """
     from selenium.common.exceptions import (
+        ElementClickInterceptedException,
+        ElementNotInteractableException,
+        NoSuchElementException,
         StaleElementReferenceException,
+        TimeoutException,
         UnexpectedAlertPresentException,
         WebDriverException,
     )
 
     ultimo_erro = None
-    for _ in range(tentativas):
+    for tentativa in range(1, max(3, tentativas) + 1):
         try:
             return funcao()
-        except StaleElementReferenceException as e:
+        except (StaleElementReferenceException, NoSuchElementException,
+                ElementClickInterceptedException, ElementNotInteractableException,
+                TimeoutException) as e:
             ultimo_erro = e
-            time.sleep(espera)
+            log(
+                f"   AVISO: '{descricao}' ainda nao ficou interagivel "
+                f"(tentativa {tentativa}/{max(3, tentativas)}): {_mensagem_curta(e)}"
+            )
+            # Nao reutiliza WebElement: a proxima chamada de funcao deve
+            # localizar tudo novamente. Espera crescente imita o ritmo
+            # humano e da tempo para AJAX, overlays e re-renderizacoes.
+            time.sleep(espera * tentativa)
         except UnexpectedAlertPresentException as e:
             ultimo_erro = e
             try:
@@ -288,12 +313,16 @@ def _com_retry_stale(driver, descricao, funcao, tentativas=4, espera=0.5):
                 pass
             time.sleep(espera)
         except WebDriverException as e:
-            if "aborted by navigation" not in str(e) and "not attached to an active page" not in str(e).lower():
-                raise
             ultimo_erro = e
-            log(f"   AVISO: pagina ainda navegando durante '{descricao}' - aguardando e tentando de novo.")
-            time.sleep(espera * 2)
-    raise RuntimeError(f"PAROU: elemento ficou obsoleto/bloqueado repetidamente em '{descricao}': {ultimo_erro}")
+            log(
+                f"   AVISO: navegador recusou temporariamente '{descricao}' "
+                f"(tentativa {tentativa}/{max(3, tentativas)}): {_mensagem_curta(e)}"
+            )
+            time.sleep(espera * tentativa)
+    raise RuntimeError(
+        f"PAROU: '{descricao}' falhou apos {max(3, tentativas)} tentativas conscientes: "
+        f"{_mensagem_curta(ultimo_erro)}"
+    )
 
 
 def _esperar_select_populado(driver, select_id, timeout=15):
@@ -306,10 +335,25 @@ def _esperar_select_populado(driver, select_id, timeout=15):
     ainda com so o placeholder. Espera ativamente ate ter mais de 1 opcao
     (index 0 e sempre o placeholder tipo '-- Selecione --').
     """
-    WebDriverWait(driver, timeout).until(
-        lambda d: len(Select(d.find_element(By.ID, select_id)).options) > 1
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            WebDriverWait(driver, timeout + (tentativa - 1) * 5).until(
+                lambda d: len(Select(d.find_element(By.ID, select_id)).options) > 1
+            )
+            # Relocaliza depois da espera: o AJAX pode ter substituido o
+            # <select> que satisfez o ultimo poll.
+            return Select(driver.find_element(By.ID, select_id))
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"   AVISO: combo '{select_id}' ainda vazio/instavel "
+                f"(tentativa {tentativa}/3) - aguardando a cascata AJAX."
+            )
+            time.sleep(1.5 * tentativa)
+    raise RuntimeError(
+        f"PAROU: combo '{select_id}' nao populou apos 3 tentativas: {_mensagem_curta(ultimo_erro)}"
     )
-    return Select(driver.find_element(By.ID, select_id))
 
 
 # ---------------------------------------------------------------------
@@ -1385,6 +1429,69 @@ def _preencher_cadastro_pessoa_fisica(driver, dados_pessoa, log_prefixo):
     _incluir_endereco_pessoa(driver, dados_pessoa, log_prefixo)
 
 
+def _concluir_cadastro_pessoa_aberto(driver, dados_pessoa, log_prefixo, tentativas=3):
+    """Conclui a subpagina ``pessoa_cadastrar`` e confirma a saida real.
+
+    No TJMG, clicar Salvar com alguma validacao ainda pendente conserva a
+    mesma pagina, sem necessariamente gerar alert. Antes o codigo confundia
+    a ausencia de ``selTipoPessoa`` nessa subpagina com avancar da etapa 3.
+    Esta funcao repassa os campos, tenta salvar tres vezes e so retorna
+    depois que a URL/tela realmente deixou o cadastro.
+    """
+    ultimo_diagnostico = ""
+    for tentativa in range(1, max(3, tentativas) + 1):
+        _preencher_cadastro_pessoa_fisica(driver, dados_pessoa, log_prefixo)
+        _preencher_combos_nao_declarados(driver, log, log_prefixo)
+
+        botoes = driver.find_elements(By.ID, "btnSalvar") or driver.find_elements(By.NAME, "sbmSalvarPessoa")
+        if not botoes:
+            raise RuntimeError("PAROU: tela de Cadastro de Pessoa sem botao Salvar conhecido.")
+
+        driver.execute_script(
+            "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();", botoes[0]
+        )
+
+        try:
+            alerta = WebDriverWait(driver, 4).until(EC.alert_is_present())
+            texto = alerta.text
+            alerta.accept()
+            log(f"{log_prefixo}: alerta apos Salvar (tentativa {tentativa}/3): '{texto}' - aceito.")
+        except Exception:
+            pass
+
+        try:
+            WebDriverWait(driver, 12).until(
+                lambda d: "acao=pessoa_cadastrar" not in d.current_url.lower()
+                and "cadastro de pessoa" not in d.title.lower()
+            )
+            log(f"{log_prefixo}: Cadastro de Pessoa salvo; retorno ao fluxo da etapa 3 confirmado.")
+            return True
+        except Exception:
+            # Captura mensagens que o eproc deixou na propria pagina. O
+            # texto vai para o log e ajuda a mapear outra exigencia do TJ,
+            # sem despejar o HTML inteiro nem dados pessoais.
+            mensagens = driver.execute_script(
+                """
+                const sels = ['.alert-danger','.alert-warning','.erro','.error',
+                              '.invalid-feedback','.help-block'];
+                return [...document.querySelectorAll(sels.join(','))]
+                    .filter(e => e.offsetParent !== null && (e.innerText || '').trim())
+                    .map(e => e.innerText.trim()).slice(0, 8);
+                """
+            ) or []
+            ultimo_diagnostico = " | ".join(dict.fromkeys(mensagens)) or "nenhuma mensagem de validacao visivel"
+            log(
+                f"   AVISO: TJ manteve o Cadastro de Pessoa aberto apos Salvar "
+                f"(tentativa {tentativa}/3): {ultimo_diagnostico}"
+            )
+            time.sleep(1.5 * tentativa)
+
+    raise RuntimeError(
+        "PAROU: Cadastro de Pessoa Fisica continuou aberto apos 3 tentativas de Salvar. "
+        f"Validacao observada: {ultimo_diagnostico}"
+    )
+
+
 def _selecionar_uf_e_cidade_endereco(driver, uf, cidade, log, log_prefixo):
     """
     Seleciona UF (id 'selUf') e Cidade (id 'selLocalidade') do bloco de
@@ -1568,11 +1675,63 @@ def _incluir_endereco_pessoa(driver, dados_pessoa, log_prefixo):
 
         _selecionar_uf_e_cidade_endereco(driver, dados_pessoa.get("uf"), dados_pessoa.get("cidade"), log, log_prefixo)
 
-        botao_incluir_end = driver.find_element(By.ID, "btnIncEnd")
-        driver.execute_script("arguments[0].scrollIntoView({block: 'center'}); arguments[0].click();", botao_incluir_end)
-        log(f"{log_prefixo}: endereco incluido a partir do CEP da minuta ({cep}).")
+        def _endereco_apareceu_na_lista(d):
+            return d.execute_script(
+                r"""
+                var linhas = document.querySelectorAll('table tr');
+                for (var i = 0; i < linhas.length; i++) {
+                    var t = linhas[i].innerText || '';
+                    if ((t.indexOf('Residencial') !== -1 || t.indexOf('Comercial') !== -1) && t.trim().length > 20) {
+                        return true;
+                    }
+                }
+                return false;
+                """
+            )
+
+        ultimo_erro_incluir = None
+        for tentativa in range(1, 4):
+            try:
+                botao_incluir_end = WebDriverWait(driver, 10).until(
+                    EC.presence_of_element_located((By.ID, "btnIncEnd"))
+                )
+                driver.execute_script(
+                    "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();",
+                    botao_incluir_end,
+                )
+                WebDriverWait(driver, 10).until(_endereco_apareceu_na_lista)
+                log(
+                    f"{log_prefixo}: endereco incluido e confirmado na lista "
+                    f"a partir do CEP da minuta ({cep})."
+                )
+                return
+            except Exception as e:
+                ultimo_erro_incluir = e
+                try:
+                    alerta = driver.switch_to.alert
+                    texto_alerta = alerta.text
+                    alerta.accept()
+                    log(
+                        f"   Validacao ao incluir endereco ({log_prefixo}, tentativa "
+                        f"{tentativa}/3): '{texto_alerta}'."
+                    )
+                except Exception:
+                    pass
+                log(
+                    f"   AVISO: clique em Incluir endereco nao criou uma linha "
+                    f"(tentativa {tentativa}/3) - relendo campos e tentando novamente."
+                )
+                time.sleep(1.5 * tentativa)
+
+        raise RuntimeError(
+            "o endereco foi preenchido, mas nao apareceu na lista apos 3 tentativas de Incluir: "
+            f"{_mensagem_curta(ultimo_erro_incluir)}"
+        )
     except Exception as e:
         log(f"   AVISO: nao consegui incluir o endereco na tela de cadastro ({log_prefixo}): {_mensagem_curta(e)}")
+        raise RuntimeError(
+            f"PAROU: endereco obrigatorio de {log_prefixo} nao foi incluido/confirmado: {_mensagem_curta(e)}"
+        ) from e
 
 
 def _consultar_e_incluir_parte(driver, tipo_pessoa, documento, log_prefixo, marcar_principal_sim, dados_pessoa=None):
@@ -1762,7 +1921,19 @@ def _consultar_e_incluir_parte(driver, tipo_pessoa, documento, log_prefixo, marc
             log(f"   AVISO: pagina nao estabilizou em 15s apos Salvar ({log_prefixo}) - seguindo mesmo assim.")
 
         if not driver.find_elements(By.ID, "selTipoPessoa"):
-            log(f"{log_prefixo}: apos 'Salvar', a pagina avancou sozinha (titulo: '{driver.title}') - considerado incluido.")
+            # Ausencia de selTipoPessoa NAO prova que avancou: esse campo
+            # tambem nao existe na propria subpagina pessoa_cadastrar. So
+            # aceita inclusao quando saiu positivamente dessa subpagina.
+            ainda_no_cadastro = (
+                "acao=pessoa_cadastrar" in driver.current_url.lower()
+                or "cadastro de pessoa" in driver.title.lower()
+            )
+            if ainda_no_cadastro:
+                raise RuntimeError(
+                    f"Cadastro de Pessoa de {log_prefixo} permaneceu aberto depois de Salvar; "
+                    "nao vou considerar a parte incluida sem confirmacao."
+                )
+            log(f"{log_prefixo}: apos 'Salvar', a pagina saiu do cadastro (titulo: '{driver.title}') - considerado incluido.")
             return
 
         log(f"{log_prefixo}: apos 'Salvar', voltou pra tela de busca desta etapa - refazendo Consultar (agora {documento} ja esta cadastrado).")
@@ -1833,9 +2004,31 @@ def preencher_etapa3_autor(driver, dados):
         "numero_endereco": dados.get("numero_endereco_autor"),
         "sexo": dados.get("sexo_autor"),
     }
-    _consultar_e_incluir_parte(
-        driver, "PF", dados["cpf_autor"], "Autor", marcar_principal_sim=True, dados_pessoa=dados_pessoa_autor
+    # Recuperacao especifica do TJMG: se uma tentativa anterior ficou na
+    # subpagina de Cadastro de Pessoa Fisica, termina essa tela primeiro em
+    # vez de procurar campos da etapa 1 ou reiniciar a consulta do autor.
+    em_cadastro = (
+        "acao=pessoa_cadastrar" in driver.current_url.lower()
+        or "cadastro de pessoa" in driver.title.lower()
     )
+    if em_cadastro:
+        log("Autor: retomando a subpagina de Cadastro de Pessoa Fisica que permaneceu aberta.")
+        _concluir_cadastro_pessoa_aberto(driver, dados_pessoa_autor, "Autor")
+        etapa_apos_cadastro = detectar_etapa_atual(driver)
+        if etapa_apos_cadastro and etapa_apos_cadastro >= 4:
+            log(
+                f"Autor: o eproc avancou automaticamente para a etapa {etapa_apos_cadastro}/5 "
+                "depois do cadastro; nao clicarei em Proxima novamente."
+            )
+            return
+
+    # Alguns eProcs voltam para a busca depois de cadastrar; outros ja
+    # incluem a pessoa e deixam a etapa 3 pronta. Consulta novamente apenas
+    # quando o formulario de busca realmente estiver presente.
+    if not em_cadastro or driver.find_elements(By.ID, "selTipoPessoa"):
+        _consultar_e_incluir_parte(
+            driver, "PF", dados["cpf_autor"], "Autor", marcar_principal_sim=True, dados_pessoa=dados_pessoa_autor
+        )
 
     try:
         sel_justica = WebDriverWait(driver, 8).until(
@@ -2523,8 +2716,8 @@ def notificar_protocolo_via_whatsapp(driver, dados):
       4. Segue pro proximo cliente de qualquer forma - nunca trava o
          pipeline por causa de um canal de notificacao.
 
-    Retorna a mensagem (str) em caso de sucesso na deteccao da tela de
-    confirmacao (independente de qual canal de envio funcionou), ou None
+    Retorna ``(mensagem, whatsapp_ok)`` em caso de sucesso na deteccao da
+    tela de confirmacao, ou None
     se nao foi possivel nem detectar a tela de confirmacao / extrair o
     numero do processo - quem chama (ex.: orquestrador_eproc.py) usa esse
     retorno pra tambem encaminhar a mesma mensagem por outro canal.
@@ -2595,7 +2788,7 @@ def notificar_protocolo_via_whatsapp(driver, dados):
                 "ERROR",
             )
 
-    return mensagem
+    return mensagem, whatsapp_ok
 
 
 def _confirmar_ajuizamento_se_necessario(driver, timeout=10):

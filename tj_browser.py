@@ -15,7 +15,7 @@ import threading
 import time
 
 from selenium import webdriver
-from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.edge.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import Select, WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -52,7 +52,7 @@ CLASSIFICACAO_DOCUMENTOS_ESAJ = [
     ("PRINT", "Captura de Tela - Print"),
 ]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PROFILE_DIR = os.path.join(BASE_DIR, "chrome_profile")
+PROFILE_DIR = os.path.join(BASE_DIR, "edge_profile")
 
 # Certificado padrao pro login automatico no e-SAJ (ver memoria de projeto
 # 'pin-certificado-automatico', atualizacao de 2026-07-27): sempre o TOKEN
@@ -77,22 +77,27 @@ XPATH_CAMPO_TOKEN = (
 
 
 def get_chrome_path():
-    """Localiza o executavel do Google Chrome no sistema (mesma logica do WebWhatsApp)."""
+    """Localiza o Microsoft Edge usado pelos portais judiciais.
+
+    O nome da funcao foi preservado por compatibilidade interna. O Chrome
+    continua reservado ao WhatsApp (porta 9230); o navegador judicial usa
+    Edge porque o eProc-TJMG validou o certificado do Vitor nele e rejeitou
+    o mesmo token no Chrome.
+    """
     caminhos = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        os.path.expanduser(r"~\AppData\Local\Google\Chrome\Application\chrome.exe"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        os.path.expanduser(r"~\AppData\Local\Microsoft\Edge\Application\msedge.exe"),
     ]
     for caminho in caminhos:
         if os.path.exists(caminho):
             return caminho
-    return "chrome.exe"
+    return "msedge.exe"
 
 
 def conectar_chrome(log=print):
     """
-    Conecta via CDP a um Chrome ja aberto na porta 9222 (mesma porta usada pelo
-    AutomacaoPeticoes do WebWhatsApp) ou abre um novo com essa porta habilitada.
+    Conecta via CDP ao Edge judicial aberto na porta 9222 ou abre um novo.
 
     O Chrome recem-aberto usa '--disable-blink-features=AutomationControlled'
     (aprendido ao vivo em 2026-07-27 contra o eProc TJPR: a sessao caiu duas
@@ -119,13 +124,13 @@ def conectar_chrome(log=print):
 
     if porta_ja_escutando:
         try:
-            driver = webdriver.Chrome(options=options)
-            log("[CHROME] Conectado ao Google Chrome ja em execucao.")
+            driver = webdriver.Edge(options=options)
+            log("[EDGE] Conectado ao Microsoft Edge judicial ja em execucao.")
             return driver
         except Exception:
             pass
 
-    log("[CHROME] Nenhum Chrome com depuracao remota ativo; abrindo um novo...")
+    log("[EDGE] Nenhum Edge judicial com depuracao remota ativo; abrindo um novo...")
     subprocess.Popen(
         [
             get_chrome_path(),
@@ -146,8 +151,8 @@ def conectar_chrome(log=print):
                 break
         time.sleep(0.3)
 
-    driver = webdriver.Chrome(options=options)
-    log("[CHROME] Conectado ao Google Chrome recem-aberto.")
+    driver = webdriver.Edge(options=options)
+    log("[EDGE] Conectado ao Microsoft Edge judicial recem-aberto.")
     return driver
 
 
@@ -234,25 +239,107 @@ def selecionar_certificado_e_entrar(driver, nome_certificado, log=print, timeout
     return url_antes
 
 
+def _confirmar_dados_cna_se_aparecer(driver, log=print, timeout=5):
+    """
+    Depois do login por certificado, ALGUNS tribunais e-SAJ mostram uma
+    tela extra 'Cadastro de Usuario' ("Seus dados no portal e-SAJ foram
+    atualizados com base no Cadastro Nacional dos Advogados (CNA). Confira
+    abaixo:") com um botao 'OK' (id='confirmarDados') antes de seguir pro
+    portal de verdade - CONFIRMADO AO VIVO 2026-08-03 (e-SAJ-TJAL, cliente
+    Rogerio Francisco Barbosa de Lins). Clica se aparecer; nunca trava se
+    nao aparecer (a maioria dos tribunais - ex. TJSP - nao tem essa tela).
+    """
+    try:
+        botao = WebDriverWait(driver, timeout).until(EC.element_to_be_clickable((By.ID, "confirmarDados")))
+        botao.click()
+        log("  OK: tela de confirmacao de dados (CNA) apareceu - 'OK' clicado.")
+        time.sleep(1)
+    except Exception:
+        pass  # tela nao apareceu - segue normal
+
+
+def _clicar_por_texto(driver, texto, seletor_css, timeout=15):
+    """
+    Espera e clica no primeiro elemento que bate 'seletor_css' cujo texto
+    visivel seja EXATAMENTE 'texto' (apos strip) - usado pro portal novo
+    do e-SAJ (ver criar_peticao_inicial_1_grau), onde varios niveis de
+    menu/cards reusam a MESMA classe CSS pra textos diferentes (nao da pra
+    confiar so na classe, precisa casar o texto tambem, nunca por indice).
+    """
+    def _achar(d):
+        for el in d.find_elements(By.CSS_SELECTOR, seletor_css):
+            if el.text.strip() == texto:
+                return el
+        return False
+
+    el = WebDriverWait(driver, timeout).until(_achar)
+    driver.execute_script("arguments[0].click();", el)
+    return el
+
+
 def criar_peticao_inicial_1_grau(driver, log=print, timeout=20):
     """
-    Especifico do e-SAJ (validado ao vivo em 2026-07-26 contra o TJSP): na
-    tela de Peticionamento pos-login, clica em 'Criar Peticao Inicial' e
-    depois em '1o Grau', deixando o formulario da peticao aberto para o
+    Especifico do e-SAJ: na tela de Peticionamento pos-login, chega no
+    formulario de Peticao Inicial de 1o Grau, deixando-o aberto para o
     advogado anexar os documentos e revisar. A automacao NUNCA clica em
     'Protocolar' - isso continua sendo decisao humana.
-    """
-    botao_dropdown = WebDriverWait(driver, timeout).until(
-        EC.element_to_be_clickable((By.ID, "dropdownCriarPeticaoInicial"))
-    )
-    botao_dropdown.click()
-    log("  OK: 'Criar Peticao Inicial' clicado (dropdown aberto).")
 
-    link_1grau = WebDriverWait(driver, timeout).until(
-        EC.element_to_be_clickable((By.ID, "botaoCriarPeticaoInicialPG"))
-    )
-    link_1grau.click()
-    log("  OK: 'Criar Peticao Inicial de 1o Grau' clicado.")
+    2 fluxos DIFERENTES confirmados ao vivo (mesmo software e-SAJ, portais
+    de tela diferentes por tribunal):
+
+    1. TJSP (validado 2026-07-26) - a tela pos-login ja tem o botao
+       'Criar Peticao Inicial' (dropdown, id='dropdownCriarPeticaoInicial')
+       direto: clica ele + 'Peticionamento Inicial de 1o Grau'
+       (id='botaoCriarPeticaoInicialPG') e pronto.
+
+    2. TJAL (confirmado ao vivo 2026-08-03, cliente Rogerio Francisco
+       Barbosa de Lins - roteiro passo a passo ensinado pelo usuario
+       direto da tela real) - portal mais novo, SEM esse dropdown:
+       a. Pode aparecer uma tela extra de confirmar dados do CNA antes
+          (ver _confirmar_dados_cna_se_aparecer) - sempre tentada primeiro.
+       b. Cai na home do 'Portal de Servicos' - clica no item de menu
+          lateral 'Peticionamento Eletrônico'.
+       c. Abre uma tela com 3 cards ('Peticionamento Eletrônico de 1º
+          Grau'/'de 2º Grau'/'Turmas Recursais...') - clica no de 1º Grau.
+       d. Abre OUTRA tela, agora com 3 cards ('Peticionamento Inicial de
+          1º Grau'/'Peticionamento Intermediário...'/'Consulta de
+          Petições...') - clica no 'Peticionamento Inicial de 1º Grau'.
+       e. Ai sim abre o formulario real da peticao (mesma estrutura do
+          TJSP: Foro/Competencia/Classe/Assunto/Partes/Certificado).
+
+    Tenta o fluxo 1 (TJSP) primeiro com timeout curto; se o dropdown nao
+    aparecer, cai pro fluxo 2 (portal novo) - generaliza pra qualquer
+    tribunal com esse portal, nao fica hardcoded so pro TJAL.
+    """
+    _confirmar_dados_cna_se_aparecer(driver, log=log)
+
+    try:
+        botao_dropdown = WebDriverWait(driver, 6).until(
+            EC.element_to_be_clickable((By.ID, "dropdownCriarPeticaoInicial"))
+        )
+        botao_dropdown.click()
+        log("  OK: 'Criar Peticao Inicial' clicado (dropdown aberto) - portal classico (TJSP).")
+
+        link_1grau = WebDriverWait(driver, timeout).until(
+            EC.element_to_be_clickable((By.ID, "botaoCriarPeticaoInicialPG"))
+        )
+        link_1grau.click()
+        log("  OK: 'Criar Peticao Inicial de 1o Grau' clicado.")
+        return
+    except Exception:
+        log("  AVISO: dropdown classico de 'Criar Peticao Inicial' nao apareceu - tentando o portal novo (fluxo TJAL).")
+
+    _clicar_por_texto(driver, "Peticionamento Eletrônico", "div.text-xs.text-neutral-400", timeout=timeout)
+    log("  OK: menu lateral 'Peticionamento Eletrônico' clicado.")
+    time.sleep(1.5)
+
+    _clicar_por_texto(driver, "Peticionamento Eletrônico de 1º Grau", "div.text-xs.text-neutral-400", timeout=timeout)
+    log("  OK: card 'Peticionamento Eletrônico de 1º Grau' clicado.")
+    time.sleep(1.5)
+
+    _clicar_por_texto(driver, "Peticionamento Inicial de 1º Grau", "h3.card-title", timeout=timeout)
+    log("  OK: card 'Peticionamento Inicial de 1º Grau' clicado - formulario da peticao deve estar aberto.")
+    time.sleep(1.5)
 
 
 def _sessao_ja_autenticada(driver, timeout=10):
@@ -448,19 +535,51 @@ def classificar_documento_esaj(driver, nome_arquivo, tipo_documento, log=print, 
     uma das opcoes). Escopado pelo <li> do proprio documento pra nao arriscar
     mexer em outro ui-select da mesma pagina.
     """
-    li = _li_do_documento_esaj(driver, nome_arquivo, timeout=timeout)
-    li.find_element(By.CSS_SELECTOR, ".ui-select-toggle").click()
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            # Reacha o card inteiro: o Angular substitui o <li> depois de
+            # cada classificacao e qualquer referencia anterior fica stale.
+            li = _li_do_documento_esaj(driver, nome_arquivo, timeout=timeout)
+            texto_card = verificar_minuta._sem_acento(li.text).upper()
+            if verificar_minuta._sem_acento(tipo_documento).upper() in texto_card:
+                log(f"  OK: '{nome_arquivo}' ja estava classificado como '{tipo_documento}'.")
+                return True
 
-    li.find_element(By.CSS_SELECTOR, "input[type=search]").send_keys(tipo_documento)
-    time.sleep(0.8)
+            toggle = WebDriverWait(li, timeout).until(
+                lambda raiz: raiz.find_element(By.CSS_SELECTOR, ".ui-select-toggle")
+            )
+            try:
+                toggle.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", toggle)
 
-    for opcao in li.find_elements(By.CSS_SELECTOR, ".ui-select-choices-row"):
-        if opcao.text.strip() == tipo_documento:
-            opcao.click()
+            campo = WebDriverWait(li, timeout).until(
+                lambda raiz: raiz.find_element(By.CSS_SELECTOR, "input[type=search]")
+            )
+            campo.clear()
+            campo.send_keys(tipo_documento)
+            opcoes = WebDriverWait(li, timeout).until(
+                lambda raiz: [o for o in raiz.find_elements(By.CSS_SELECTOR, ".ui-select-choices-row") if o.is_displayed()]
+            )
+            opcao = next((o for o in opcoes if o.text.strip() == tipo_documento), None)
+            if not opcao:
+                raise RuntimeError(f"opcao '{tipo_documento}' nao apareceu na lista")
+            try:
+                opcao.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", opcao)
             log(f"  OK: '{nome_arquivo}' classificado como '{tipo_documento}'.")
             return True
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"  AVISO: classificacao de '{nome_arquivo}' falhou na tentativa "
+                f"{tentativa}/3: {e} - vou reler o card e tentar outra estrategia."
+            )
+            time.sleep(1.5 * tentativa)
 
-    log(f"  AVISO: opcao '{tipo_documento}' nao encontrada pro documento '{nome_arquivo}' - ficou sem classificar.")
+    log(f"  AVISO: opcao '{tipo_documento}' nao aplicada a '{nome_arquivo}' apos 3 tentativas: {ultimo_erro}")
     return False
 
 
@@ -577,6 +696,28 @@ def _selecionar_ui_select_esaj(driver, id_campo, texto_busca, log=print, timeout
     'Foro Regional II - Santo Amaro'). Se sobrar mais de uma ou nenhuma,
     NAO ADIVINHA - loga as opcoes vistas e retorna False.
     """
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            resultado = _selecionar_ui_select_esaj_uma_vez(
+                driver, id_campo, texto_busca, log=log, timeout=timeout
+            )
+            if resultado:
+                return True
+            ultimo_erro = RuntimeError("nenhuma opcao exata ou unica encontrada")
+        except Exception as e:
+            ultimo_erro = e
+        log(
+            f"   AVISO: campo '{id_campo}' nao foi resolvido "
+            f"(tentativa {tentativa}/3): {ultimo_erro}"
+        )
+        time.sleep(1.5 * tentativa)
+    log(f"   AVISO: desisti de '{id_campo}' somente apos 3 tentativas: {ultimo_erro}")
+    return False
+
+
+def _selecionar_ui_select_esaj_uma_vez(driver, id_campo, texto_busca, log=print, timeout=15):
+    """Uma tentativa completa; sempre relocaliza o ui-select Angular."""
     campo = WebDriverWait(driver, timeout).until(EC.presence_of_element_located((By.ID, id_campo)))
     container = campo.find_element(By.XPATH, "ancestor::div[contains(@class,'ui-select-container')]")
     match = container.find_element(By.CSS_SELECTOR, ".ui-select-match")

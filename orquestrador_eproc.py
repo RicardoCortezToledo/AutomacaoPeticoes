@@ -58,6 +58,40 @@ XPATH_CERTIFICADO_DIGITAL = (
 XPATH_PETICAO_INICIAL = "//a[@aria-label='Petição Inicial']"
 
 MENSAGEM_AGUARDANDO = "Aguardando usuário Escolher Token, Senha PIN e 2FA..."
+TENTATIVAS_AUTOMATICAS_ETAPA = 3
+
+
+def _aguardar_pagina_estavel(driver, log, timeout=20):
+    """Espera DOM/AJAX assentarem antes de uma nova tentativa."""
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    _fechar_alerta_se_houver(driver, log)
+    try:
+        WebDriverWait(driver, timeout).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
+    except Exception:
+        # readyState nao representa bem todos os portais JSF; e apenas um
+        # sinal auxiliar, nunca motivo isolado para chamar o usuario.
+        pass
+
+    try:
+        WebDriverWait(driver, 8).until(
+            lambda d: not d.execute_script(
+                """
+                const sels = ['.ui-widget-overlay', '.blockUI', '.loading',
+                              '.ajax-status', '.rf-st-start'];
+                return sels.some(s => [...document.querySelectorAll(s)].some(e => {
+                    const st = getComputedStyle(e);
+                    return st.display !== 'none' && st.visibility !== 'hidden' &&
+                           e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0;
+                }));
+                """
+            )
+        )
+    except Exception:
+        log("   AVISO: indicador de carregamento ainda visivel; dando mais tempo antes da nova tentativa.")
+        time.sleep(2)
 
 
 def _fechar_alerta_se_houver(driver, log):
@@ -181,6 +215,12 @@ def aguardar_login_advogado_pje(driver, log, intervalo=4):
             if "painel_usuario/advogado.seam" in driver.current_url:
                 log(f"OK: Painel do Advogado (PJe) detectado apos {decorrido:.0f}s.")
                 return
+            if "QuadroAviso/" in driver.current_url or "quadro de avisos" in driver.title.lower():
+                log(
+                    f"OK: login PJe autenticado; tela intermediaria 'Quadro de avisos' detectada "
+                    f"apos {decorrido:.0f}s."
+                )
+                return
         except UnexpectedAlertPresentException:
             _fechar_alerta_se_houver(driver, log)
         except Exception:
@@ -273,7 +313,7 @@ def _resolver_fallback_manualmente(driver, entrada, log, perguntar_fallback):
             "sozinha - o preenchimento a partir daqui e manual.\n\n"
             "Deseja resolver manualmente (avisar quando terminar), pular este cliente ou sair?"
         )
-        decisao = perguntar_fallback(pergunta, tem_fallback=False)
+        decisao = perguntar_fallback(pergunta, tem_fallback=False, nome_fallback="__PROXIMO__")
 
         if decisao == "sair":
             log("Usuario escolheu SAIR - interrompendo TODO o processamento.", "ERROR")
@@ -283,11 +323,19 @@ def _resolver_fallback_manualmente(driver, entrada, log, perguntar_fallback):
             log("Usuario escolheu PULAR este cliente (fallback).", "ERROR")
             return
 
-        if decisao == "manual":
-            log("Aguardando o advogado terminar no sistema fallback e clicar em 'Voltar para o Robô'...", "ERROR")
-            eproc_peticionar.aguardar_retomada_manual(log)
-            log("OK: avancando para o proximo cliente.")
+        if decisao == "proximo":
+            log("Usuario clicou 'Próximo Cliente' no fallback - avancando SEM pintar verde.", "ERROR")
             return
+
+        if decisao == "retry":
+            log("'Tentar Novamente' clicado no fallback - relendo a mesma tela; nenhum cliente novo sera aberto.")
+            continue
+
+        if decisao == "manual":
+            log("Aguardando ajuste manual no fallback e clique em 'Voltar para o Robô'...", "ERROR")
+            eproc_peticionar.aguardar_retomada_manual(log)
+            log("OK: relendo o mesmo cliente no fallback; nao foi marcado como concluido.")
+            continue
 
         # qualquer outra resposta inesperada (ex.: "fallback", que a GUI
         # nao deveria oferecer com tem_fallback=False) - pergunta de novo
@@ -326,35 +374,77 @@ def processar_um_cliente_eproc(driver, entrada, log, perguntar_fallback):
     nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
 
     etapa_retomada = None  # None = comeca do zero (clicar_peticao_inicial + etapa1)
+    falhas_automaticas = 0
+    etapa_em_execucao = 1
+    finalizacao_iniciada = False
 
     while True:
         try:
             if etapa_retomada is None:
+                etapa_em_execucao = 1
                 eproc_peticionar.clicar_peticao_inicial(driver)
+
+            if etapa_retomada is None or etapa_retomada <= 1:
+                etapa_em_execucao = 1
                 eproc_peticionar.preencher_etapa1(driver, dados)
+                falhas_automaticas = 0
 
             if etapa_retomada is None or etapa_retomada <= 2:
+                etapa_em_execucao = 2
                 if not eproc_peticionar.preencher_etapa2(driver):
                     raise RuntimeError(
                         f"nao consegui incluir o assunto ('{eproc_peticionar.TEXTO_ASSUNTO}', "
                         f"'{eproc_peticionar.TEXTO_ASSUNTO_FALLBACK}' nem "
                         f"'{eproc_peticionar.TEXTO_ASSUNTO_FALLBACK_2}') ou avancar da etapa 2/5"
                     )
+                falhas_automaticas = 0
 
             if etapa_retomada is None or etapa_retomada <= 3:
+                etapa_em_execucao = 3
                 eproc_peticionar.preencher_etapa3_autor(driver, dados)
+                falhas_automaticas = 0
             if etapa_retomada is None or etapa_retomada <= 4:
+                etapa_em_execucao = 4
                 eproc_peticionar.preencher_etapa4_reus(driver, dados)
+                falhas_automaticas = 0
 
+            etapa_em_execucao = 5
             documentos_ok = eproc_peticionar.preencher_etapa5_documentos(driver, dados)
             if not documentos_ok:
                 raise RuntimeError("documento(s) sem Tipo definido apos upload")
+            falhas_automaticas = 0
 
+            # Depois deste ponto uma repeticao cega poderia distribuir o
+            # mesmo processo duas vezes. clicar_finalizar ja possui suas
+            # alternativas de clique; se houver incerteza apos o clique,
+            # a decisao continua humana por seguranca juridica.
+            finalizacao_iniciada = True
             eproc_peticionar.clicar_finalizar(driver)
             break  # preenchimento + protocolo OK - sai do loop de retomada
         except Exception as e:
             motivo = str(e) if isinstance(e, RuntimeError) else eproc_peticionar._mensagem_curta(e)
             log(f"ERRO: falha ao processar '{nome_cliente}': {motivo}", "ERROR")
+
+            # Antes de incomodar o usuario, observa onde o navegador
+            # realmente ficou e tenta novamente ao menos tres vezes. Se a
+            # acao falhou no Python mas a pagina avancou, retoma da nova
+            # etapa em vez de repetir a anterior e duplicar dados.
+            if not finalizacao_iniciada and falhas_automaticas < TENTATIVAS_AUTOMATICAS_ETAPA:
+                falhas_automaticas += 1
+                etapa_detectada = eproc_peticionar.detectar_etapa_atual(driver)
+                if etapa_detectada:
+                    etapa_retomada = etapa_detectada
+                elif etapa_retomada is None:
+                    etapa_retomada = etapa_em_execucao
+                log(
+                    f"RECUPERACAO AUTOMATICA {falhas_automaticas}/{TENTATIVAS_AUTOMATICAS_ETAPA}: "
+                    f"tela observada na etapa {etapa_detectada or 'nao identificada'}; "
+                    f"vou aguardar e tentar novamente sem abrir a MessageBox.",
+                    "ERROR",
+                )
+                _aguardar_pagina_estavel(driver, log)
+                time.sleep(1.5 * falhas_automaticas)
+                continue
 
             decisao = _pedir_decisao(driver, entrada, motivo, log, perguntar_fallback)
 
@@ -371,11 +461,33 @@ def processar_um_cliente_eproc(driver, entrada, log, perguntar_fallback):
                 _resolver_fallback_manualmente(driver, entrada, log, perguntar_fallback)
                 return False, motivo
 
+            if decisao == "retry":
+                etapa_detectada = eproc_peticionar.detectar_etapa_atual(driver)
+                if finalizacao_iniciada and etapa_detectada != 5:
+                    log(
+                        "'Tentar Novamente' nao repetira o clique Finalizar porque o estado do protocolo e incerto. "
+                        "Posicione/confirme a tela manualmente antes de retomar.",
+                        "ERROR",
+                    )
+                    eproc_peticionar.aguardar_retomada_manual(log)
+                    etapa_detectada = eproc_peticionar.detectar_etapa_atual(driver)
+                etapa_retomada = etapa_detectada or etapa_em_execucao
+                falhas_automaticas = 0
+                finalizacao_iniciada = False
+                log(
+                    f"'Tentar Novamente' clicado: tela relida; retomando na etapa "
+                    f"{etapa_retomada}/5 do mesmo cliente."
+                )
+                _aguardar_pagina_estavel(driver, log)
+                continue
+
             # decisao == "manual"
             log("Aguardando o advogado completar manualmente e clicar em 'Voltar para o Robô'...", "ERROR")
             eproc_peticionar.aguardar_retomada_manual(log)
 
             etapa_retomada = eproc_peticionar.detectar_etapa_atual(driver)
+            falhas_automaticas = 0
+            finalizacao_iniciada = False
             if not etapa_retomada:
                 motivo = (
                     "nao consegui reconhecer em qual etapa o navegador esta apos a acao manual "
@@ -390,8 +502,8 @@ def processar_um_cliente_eproc(driver, entrada, log, perguntar_fallback):
     # A partir daqui o clique em Finalizar ja aconteceu - o protocolo pode
     # ja ter sido feito de verdade, entao NAO pede mais decisao (evita
     # risco de duplicar o processo em outro sistema).
-    mensagem = eproc_peticionar.notificar_protocolo_via_whatsapp(driver, dados)
-    if not mensagem:
+    resultado_notificacao = eproc_peticionar.notificar_protocolo_via_whatsapp(driver, dados)
+    if not resultado_notificacao:
         log(
             f"ERRO: o protocolo de '{nome_cliente}' pode ter sido concluido, mas nao consegui confirmar "
             "(tela de 'Processo distribuído' nao detectada) - revisar manualmente.",
@@ -399,12 +511,26 @@ def processar_um_cliente_eproc(driver, entrada, log, perguntar_fallback):
         )
         return False, "protocolo nao confirmado (tela de 'Processo distribuído' nao detectada)"
 
+    mensagem, whatsapp_ok = resultado_notificacao
+
     telegram_alertas.enviar_alerta(mensagem, log=log)
 
     caminho_protocolado = os.path.join(dados["pasta_cliente"], eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO)
     with open(caminho_protocolado, "w", encoding="utf-8") as f:
         f.write(f"Processado em {time.strftime('%Y-%m-%d %H:%M:%S')} - TJ{dados['uf']} - protocolado (eproc)\n")
     log(f"OK: '{eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO}' criado para '{nome_cliente}'.")
+
+    if not whatsapp_ok:
+        log(
+            f"ERRO: processo de '{nome_cliente}' foi protocolado e PROTOCOLADO.txt foi criado, mas o WhatsApp "
+            "nao confirmou envio; a linha NAO sera pintada de verde.",
+            "ERROR",
+        )
+        return False, "processo protocolado, mas notificacao de WhatsApp nao confirmada"
+
+    if not os.path.exists(caminho_protocolado):
+        log("ERRO: PROTOCOLADO.txt nao foi confirmado no disco; linha NAO sera pintada de verde.", "ERROR")
+        return False, "PROTOCOLADO.txt nao confirmado no disco"
 
     return True, None
 
@@ -511,12 +637,15 @@ def _processar_cliente_esaj(driver, entrada, log):
         )
         tj_browser.enviar_e_classificar_documentos_esaj(driver, dados["pasta_cliente"], log=log)
         log(f"  OK: peticao inicial do e-SAJ pronta para '{nome_cliente}' - revisar e protocolar manualmente.")
+        return True, None
     except Exception as e:
+        detalhe = eproc_peticionar._mensagem_curta(e)
         log(
             f"  AVISO: falha no fluxo automatico do e-SAJ para '{nome_cliente}': "
-            f"{eproc_peticionar._mensagem_curta(e)} - pagina deixada aberta para conclusao manual.",
+            f"{detalhe} - pagina deixada aberta para conclusao manual.",
             "ERROR",
         )
+        return False, detalhe
 
 
 def _processar_cliente_pje(driver, entrada, log):
@@ -573,7 +702,9 @@ def _processar_cliente_pje(driver, entrada, log):
         "CONFERIR contra o texto da minuta antes de assinar/protocolar.")
 
     try:
-        pje_peticionar.abrir_novo_processo(driver, entrada["url"], log=log)
+        pje_peticionar.abrir_novo_processo(
+            driver, entrada["url"], uf=entrada.get("uf"), log=log
+        )
 
         pje_peticionar.preencher_dados_iniciais(
             driver,
@@ -635,7 +766,10 @@ def _processar_cliente_pje(driver, entrada, log):
         return False, detalhe
 
 
-def _bloquear_ate_decisao(pergunta, nome_cliente, sistema, log, perguntar_fallback, ao_concluir_cliente=None):
+def _bloquear_ate_decisao(
+    pergunta, nome_cliente, sistema, log, perguntar_fallback,
+    ao_concluir_cliente=None, ao_retomar=None,
+):
     """
     REGRA DE OURO da fila eProc (nunca avancar pro proximo cliente sem
     decisao explicita do usuario) - nucleo compartilhado por
@@ -645,32 +779,59 @@ def _bloquear_ate_decisao(pergunta, nome_cliente, sistema, log, perguntar_fallba
     esta aberta) e bloqueia ate o usuario dizer que terminou manualmente,
     pular este cliente, ou sair.
 
-    Se o usuario escolher "manual", chama 'ao_concluir_cliente(nome_cliente)'
-    (se fornecido) - o dialogo sempre pede explicitamente pra terminar
-    (assinar/protocolar) ANTES de avisar, entao "terminei" e o melhor sinal
-    disponivel de que o processo foi distribuido de verdade (pedido
-    explicito do usuario 2026-08-02: pintar de verde na Treeview todo
-    cliente que chegar ao final). NAO chamado se o usuario pulou ou saiu.
+    IMPORTANTE: nenhuma decisao desta funcao pinta a linha de verde.
+    "Proximo Cliente" apenas avanca a fila. Verde e exclusivo do protocolo
+    confirmado + WhatsApp enviado + PROTOCOLADO.txt criado no fluxo eProc.
 
     Retorna False se o usuario escolheu "sair" (quem chama deve parar TODO
     o processamento dos demais tribunais, nao so este cliente).
     """
     while True:
-        decisao = perguntar_fallback(pergunta, tem_fallback=False)
+        decisao = perguntar_fallback(
+            pergunta, tem_fallback=False, nome_fallback="__PROXIMO__"
+        )
 
         if decisao == "sair":
             log("Usuario escolheu SAIR durante os demais tribunais - interrompendo TODO o processamento.", "ERROR")
             return False
-        if decisao == "pular":
-            log(f"Usuario escolheu PULAR '{nome_cliente}' ({sistema}).", "ERROR")
+        if decisao == "proximo":
+            log(
+                f"Usuario clicou 'Próximo Cliente' para '{nome_cliente}': avancando SEM pintar verde "
+                "(nao houve confirmacao de WhatsApp + PROTOCOLADO.txt).",
+                "ERROR",
+            )
             return True
+        if decisao == "retry":
+            log(f"'Tentar Novamente' clicado para '{nome_cliente}' - relendo a tela atual.")
+            if ao_retomar:
+                try:
+                    recuperou, detalhe = ao_retomar()
+                    log(f"Retentativa no cliente atual: {detalhe}", None if recuperou else "ERROR")
+                except Exception as e:
+                    log(
+                        f"Retentativa permaneceu no cliente atual: {eproc_peticionar._mensagem_curta(e)}",
+                        "ERROR",
+                    )
+            else:
+                log("Este sistema ainda nao tem retomada automatica segura; tela mantida para nova decisao.", "ERROR")
+            continue
         if decisao == "manual":
-            log(f"Aguardando o advogado terminar '{nome_cliente}' no {sistema} e clicar em 'Voltar para o Robô'...", "ERROR")
+            log(
+                f"Cliente '{nome_cliente}' permanece bloqueando a fila. Resolva/posicione a tela e clique "
+                "em 'Voltar para o Robô'; isso relera o cliente atual, sem concluir nem abrir o seguinte.",
+                "ERROR",
+            )
             eproc_peticionar.aguardar_retomada_manual(log)
-            log("OK: avancando para o proximo cliente.")
-            if ao_concluir_cliente:
-                ao_concluir_cliente(nome_cliente)
-            return True
+            if ao_retomar:
+                try:
+                    recuperou, detalhe = ao_retomar()
+                    log(f"Retomada do cliente atual: {detalhe}", None if recuperou else "ERROR")
+                except Exception as e:
+                    log(
+                        f"Retomada permaneceu no cliente atual: {eproc_peticionar._mensagem_curta(e)}",
+                        "ERROR",
+                    )
+            continue
         # qualquer outra resposta inesperada - pergunta de novo
 
 
@@ -699,7 +860,45 @@ def _resolver_sistema_nao_treinado(driver, entrada, log, perguntar_fallback, ao_
     return _bloquear_ate_decisao(pergunta, nome_cliente, sistema, log, perguntar_fallback, ao_concluir_cliente)
 
 
-def _confirmar_avanco_pje(entrada, log, perguntar_fallback, sucesso, detalhe_erro=None, ao_concluir_cliente=None):
+def _tentar_retomar_pje_atual(driver, entrada, log):
+    """Retoma somente estados PJe conhecidos e seguros, sem criar duplicata."""
+    dados = entrada["dados"]
+    url = driver.current_url
+
+    # TJMA: falhou na cascata antes de clicar Incluir/criar o processo.
+    # Reexecutar o fluxo e seguro porque ainda nao existe idProcesso.
+    if "Processo/cadastrar.seam" in url and "Processo/update.seam" not in url:
+        sucesso, detalhe = _processar_cliente_pje(driver, entrada, log)
+        return sucesso, detalhe or "fluxo PJe retomado desde Dados Iniciais"
+
+    # TJPA: falhou dentro do modal de pesquisa de endereco do autor. Retoma
+    # exatamente o modal aberto, inclui o endereco e vincula o autor; nao
+    # reinicia Dados Iniciais/Assunto e nao duplica processo ou parte.
+    modal_endereco = driver.find_elements(
+        By.XPATH,
+        "//div[contains(@id,'mpSelecionadorFrom')]//*[contains(normalize-space(.),'PESQUISAR ENDEREÇO')]",
+    )
+    if any(e.is_displayed() for e in modal_endereco):
+        ok = pje_peticionar._adicionar_endereco_via_modal_pesquisa(
+            driver,
+            dados.get("cep_autor"),
+            dados.get("numero_endereco_autor"),
+            dados.get("bairro"),
+            dados.get("logradouro"),
+            log,
+        )
+        if not ok:
+            return False, "modal de endereço continuou sem confirmar a inclusão"
+        pje_peticionar.finalizar_cadastro_parte(driver, log=log)
+        return True, "endereço do autor incluído e autor vinculado; cliente permanece aberto para continuar/revisar"
+
+    return False, (
+        "estado atual do PJe ainda não possui retomada automática segura; "
+        "nenhuma tela nova foi aberta e o cliente continua bloqueando a fila"
+    )
+
+
+def _confirmar_avanco_pje(driver, entrada, log, perguntar_fallback, sucesso, detalhe_erro=None, ao_concluir_cliente=None):
     """
     MESMA regra de ouro aplicada ao fluxo AUTOMATIZADO do PJe (diferente de
     _resolver_sistema_nao_treinado, que e so pro fluxo manual generico):
@@ -730,7 +929,15 @@ def _confirmar_avanco_pje(entrada, log, perguntar_fallback, sucesso, detalhe_err
             "A pagina foi deixada aberta para conclusao manual. Resolver manualmente (avisar quando terminar), "
             "pular este cliente ou sair?"
         )
-    return _bloquear_ate_decisao(pergunta, nome_cliente, "PJe", log, perguntar_fallback, ao_concluir_cliente)
+    return _bloquear_ate_decisao(
+        pergunta,
+        nome_cliente,
+        "PJe",
+        log,
+        perguntar_fallback,
+        ao_concluir_cliente,
+        ao_retomar=lambda: _tentar_retomar_pje_atual(driver, entrada, log),
+    )
 
 
 def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, ao_focar_cliente=None, ao_concluir_cliente=None):
@@ -772,7 +979,20 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
             ao_focar_cliente(nome_cliente)
 
         if entrada.get("sistema") == "e-saj":
-            _processar_cliente_esaj(driver, entrada, log)
+            sucesso_esaj, detalhe_esaj = _processar_cliente_esaj(driver, entrada, log)
+            pergunta_esaj = (
+                f"Peticao do e-SAJ preparada para '{nome_cliente}'. Revise e protocole nessa aba."
+                if sucesso_esaj else
+                f"Falha no e-SAJ para '{nome_cliente}': {detalhe_esaj}. A aba permanece aberta."
+            )
+            pergunta_esaj += (
+                "\n\nResolver manualmente mantém este cliente bloqueando a fila. "
+                "Somente 'Próximo Cliente' autoriza abrir o seguinte."
+            )
+            if not _bloquear_ate_decisao(
+                pergunta_esaj, nome_cliente, "e-SAJ", log, perguntar_fallback, ao_concluir_cliente
+            ):
+                return True
             continue
 
         if entrada.get("sistema") == "pje":
@@ -805,7 +1025,7 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
             # de ouro reforcada 2026-08-02 depois de UFs sem validacao
             # previa falharem em sequencia e o app abrir varias abas/pedir
             # PIN de certificado sem pausar entre clientes.
-            if not _confirmar_avanco_pje(entrada, log, perguntar_fallback, sucesso, detalhe_erro, ao_concluir_cliente):
+            if not _confirmar_avanco_pje(driver, entrada, log, perguntar_fallback, sucesso, detalhe_erro, ao_concluir_cliente):
                 return True
             continue
 

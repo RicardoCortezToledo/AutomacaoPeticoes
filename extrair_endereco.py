@@ -142,16 +142,17 @@ RE_FORO_REGIONAL = re.compile(
 
 # Documento de identidade (RG) do autor - so aparece em ALGUMAS minutas (as
 # que citam CNH normalmente NAO tem RG, ver ESTADOS_CIVIS abaixo); o formato
-# visto ao vivo varia entre "documento de identidade nº 103132718 DIC/RJ" e
+# visto ao vivo varia entre "documento de identidade nº 103132718 DIC/RJ",
 # "cédula de identidade RG nº 43.873.450 SSP/SP" (numero seguido do orgao
-# emissor/UF, sigla curta opcional) - confirmado ao vivo em 2026-08-02
-# (cliente José Carlos Duarte Aureliano, e-SAJ-TJSP) que a 2a variante
-# ("cédula de identidade RG") NAO batia com a regex antiga (so aceitava
-# "documento de identidade"), fazendo extrair_rg_autor devolver (None, None)
-# mesmo a minuta tendo RG - o e-SAJ entao reclamava de campo obrigatorio
-# vazio que a minuta na verdade tinha.
+# emissor/UF, sigla curta opcional - confirmado 2026-08-02, cliente José
+# Carlos Duarte Aureliano, e-SAJ-TJSP) e "cédula de identidade (RG) nº
+# 30.961.840 SEDS/AL" (RG entre PARENTESES - confirmado ao vivo 2026-08-03,
+# cliente Rogério Francisco Barbosa de Lins, e-SAJ-TJAL: a regex antiga so
+# aceitava 'RG' solto, sem parenteses, entao devolvia (None, None) mesmo a
+# minuta tendo RG - o e-SAJ exige esse campo, travando o cadastro do autor
+# por um dado que a minuta na verdade tinha).
 RE_RG_AUTOR = re.compile(
-    r"(?:documento|c[ée]dula)\s+de\s+identidade\s*(?:RG)?\s*n[ºo]\.?\s*([\d.\-xX]+)\s*([A-ZÀ-Ú]{2,10}(?:/[A-Z]{2})?)?",
+    r"(?:documento|c[ée]dula)\s+de\s+identidade\s*(?:\(?RG\)?)?\s*n[ºo]\.?\s*([\d.\-xX]+)\s*([A-ZÀ-Ú]{2,10}(?:/[A-Z]{2})?)?",
     re.IGNORECASE,
 )
 
@@ -283,11 +284,43 @@ def _dividir_paragrafos(texto):
 # essa tela. O trecho do endereco e capturado ate a proxima ocorrencia de
 # "CEP ####-###" (em vez de tentar achar o fim da frase, que se confunde
 # com abreviacoes tipo "Dra." no meio do logradouro).
+#
+# 'com sede N[AO]' -> 'com sede (N[AO]|EM)': CONFIRMADO AO VIVO 2026-08-03
+# (cliente Rogério Francisco Barbosa de Lins, e-SAJ-TJAL, 16 reus) - essa
+# minuta usa "com sede EM Rua ..." (nao "na"/"no"), fazendo o grupo do
+# endereco (CEP/numero/cidade/uf/logradouro/bairro) falhar silenciosamente
+# pra TODOS os 16 reus - cada um caia em extrair_dados_reus com endereco
+# inteiro None, apesar do endereco completo estar na minuta.
 RE_REU_PJ = re.compile(
     r"([A-ZÀ-Ú][A-ZÀ-Ú0-9&'\.\-\s]{2,100}?)\s*,\s*pessoa\s+jur[íi]dica\s+de\s+direito\s+privado[^.]{0,120}?"
     r"CNPJ\s*n[ºo°]\.?\s*(\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2})"
-    r"(?:[^.]{0,300}?com\s+sede\s+n[ao]\s+(.*?CEP\s*\d{2}\.?\d{3}-?\d{3}))?",
+    r"(?:[^.]{0,300}?com\s+sede\s+(?:n[ao]|em)\s+(.*?CEP\s*\d{2}\.?\d{3}-?\d{3}))?",
     re.IGNORECASE | re.DOTALL,
+)
+
+# Variante ANCORADA em item de lista numerada ("1. NOME LTDA, pessoa
+# juridica...", "2. OUTRO NOME, pessoa juridica...") - CONFIRMADO AO VIVO
+# 2026-08-03 (mesmo cliente/minuta acima, caso com MUITOS reus/paginas):
+# o RE_REU_PJ generico acima captura a razao social olhando pra TRAS a
+# partir de ", pessoa juridica" ate 100 caracteres, sem nenhuma ancora real
+# - quando um reu cai logo apos uma quebra de pagina, o cabecalho/rodape do
+# proprio escritorio ("TORRES & VIANA ADVOGADOS ASSOCIADOS", "Vitor André
+# Viana — OAB/SP 321.219", "PÁG. N") ou o final da frase do reu ANTERIOR
+# ("...com situação cadastral BAIXADA perante a Receita Federal") fica
+# GRUDADO no texto extraido do PDF (paginas nao se separam de forma limpa),
+# e o regex generico (com re.IGNORECASE fazendo [A-Z] bater minuscula
+# TAMBEM) engole esse lixo junto com o nome de verdade (ex.: capturou "SP
+# 321.219 PÁG. 2 2. PRIMAX LTDA" em vez de so "PRIMAX LTDA"). Como a minuta
+# desse tipo de caso (varias operadoras re solidarias) sempre numera cada
+# reu em sequencia, ancorar no inicio da linha + "N." ANTES do nome e uma
+# fonte de verdade muito mais confiavel - tentada PRIMEIRO (ver
+# extrair_dados_reus), com RE_REU_PJ generico servindo de fallback so pros
+# reus sem numeracao (ex.: minuta de reu unico, como Kaizen Gaming/Betano).
+RE_REU_PJ_NUMERADO = re.compile(
+    r"(?:^|\n)[ \t]*\d{1,3}[.\)][ \t]*([A-ZÀ-Ú][A-ZÀ-Ú0-9&'\.\-\s]{2,100}?)\s*,\s*pessoa\s+jur[íi]dica\s+de\s+direito\s+privado[^.]{0,120}?"
+    r"CNPJ\s*n[ºo°]\.?\s*(\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2})"
+    r"(?:[^.]{0,300}?com\s+sede\s+(?:n[ao]|em)\s+(.*?CEP\s*\d{2}\.?\d{3}-?\d{3}))?",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
 
 
@@ -323,16 +356,18 @@ def extrair_dados_reus(texto, cnpjs_reus):
         for cnpj in cnpjs_reus
     }
 
-    for m in RE_REU_PJ.finditer(texto):
+    def _preencher(m):
         cnpj = m.group(2)
-        if cnpj not in resultado:
-            continue
+        if cnpj not in resultado or resultado[cnpj]["razao_social"]:
+            # ja preenchido numa passada anterior (RE_REU_PJ_NUMERADO, mais
+            # confiavel) - nunca sobrescreve com um match pior.
+            return
 
         resultado[cnpj]["razao_social"] = re.sub(r"\s+", " ", m.group(1)).strip(" ,.")
 
         trecho_sede = m.group(3)
         if not trecho_sede:
-            continue
+            return
         trecho_sede = re.sub(r"\s+", " ", trecho_sede).strip(" ,.")
 
         m_cep = RE_CEP.search(trecho_sede)
@@ -349,10 +384,29 @@ def extrair_dados_reus(texto, cnpjs_reus):
             resultado[cnpj]["cidade"] = ultimo.group(1).strip()
             resultado[cnpj]["uf"] = ultimo.group(2).upper()
             segmentos_antes = [s.strip(" .") for s in trecho_sede[:ultimo.start()].split(",")]
-            segmentos_antes = [s for s in segmentos_antes if s]
+            # Descarta qualquer segmento que seja cabecalho/rodape do
+            # proprio escritorio vazado por quebra de pagina no meio do
+            # endereco (ver comentario de RE_REU_PJ_NUMERADO acima) -
+            # CONFIRMADO AO VIVO 2026-08-03 (reu MP9 CAPITAL PAY LTDA,
+            # mesma minuta): o campo 'bairro' veio com "TORRES & VIANA
+            # ADVOGADOS ASSOCIADOS ... OAB/SP 321.219 PÁG. 4" grudado -
+            # nunca digitar isso numa peticao real.
+            segmentos_antes = [
+                s for s in segmentos_antes
+                if s and not re.search(r"ADVOGADOS ASSOCIADOS|OAB[/ ]|P[ÁA]G\.\s*\d", s, re.IGNORECASE)
+            ]
             if segmentos_antes:
                 resultado[cnpj]["logradouro"] = segmentos_antes[0]
                 resultado[cnpj]["bairro"] = re.sub(r"^bairro\s+", "", segmentos_antes[-1], flags=re.IGNORECASE).strip()
+
+    # 1a passada (mais confiavel): reus numerados ("1. NOME, pessoa
+    # juridica..."). 2a passada (fallback): regex generico sem ancora,
+    # so preenche quem a 1a passada nao achou (reus sem numeracao, ex.:
+    # minuta de reu unico) - ver comentario de RE_REU_PJ_NUMERADO.
+    for m in RE_REU_PJ_NUMERADO.finditer(texto):
+        _preencher(m)
+    for m in RE_REU_PJ.finditer(texto):
+        _preencher(m)
 
     return resultado
 
