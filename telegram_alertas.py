@@ -56,9 +56,9 @@ def enviar_alerta(texto, log=print, parse_mode=None, ignorar_toggle=False):
     nao podem depender do interruptor geral de alertas (ex.:
     eproc_peticionar.notificar_protocolo_via_whatsapp usa isso como
     fallback quando o WhatsApp falha, porque essa mensagem aciona outro
-    robo do outro lado do fluxo - silencio ali e inaceitavel). NUNCA usar
-    'ignorar_toggle=True' pra alertas rotineiros/nao-criticos - o
-    interruptor geral continua desligado de proposito pra esses.
+    robo do outro lado do fluxo - silencio ali e inaceitavel) e pro resumo
+    final EXCLUSIVO das linhas vermelhas da fila, autorizado em 2026-08-03.
+    O interruptor geral continua desligado pros demais alertas rotineiros.
     """
     if not TELEGRAM_ATIVO and not ignorar_toggle:
         log("  AVISO: disparo de mensagens do Telegram esta DESLIGADO (TELEGRAM_ATIVO=False) - alerta nao enviado.")

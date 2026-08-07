@@ -21,6 +21,7 @@ import customtkinter as ctk
 from PIL import Image
 
 import configuracoes
+import controle_execucao
 import extrair_endereco
 import main as pipeline
 import whatsapp_client
@@ -126,6 +127,9 @@ class AutomacaoDriveApp(ctk.CTk):
         )
         self.btn_whatsapp.pack(fill="x", padx=20, pady=(30, 10))
 
+        # Vira "|| Pausar" (e depois "> Continuar") enquanto a automacao
+        # roda - ver _clique_botao_iniciar/iniciar_automacao/finalizar.
+        self._pipeline_rodando = False
         self.btn_iniciar = ctk.CTkButton(
             sidebar,
             text="Iniciar",
@@ -134,7 +138,7 @@ class AutomacaoDriveApp(ctk.CTk):
             hover_color=COLOR_ACCENT_HOVER,
             text_color="#ffffff",
             height=42,
-            command=self.iniciar_automacao,
+            command=self._clique_botao_iniciar,
         )
         self.btn_iniciar.pack(fill="x", padx=20, pady=(0, 10))
 
@@ -603,7 +607,11 @@ class AutomacaoDriveApp(ctk.CTk):
 
         3 secoes:
           1. Nome/numero do contato do WhatsApp que recebe a notificacao de
-             "Processo distribuído" (ver eproc_peticionar.notificar_protocolo_via_whatsapp).
+             "Processo distribuído" (ver eproc_peticionar.notificar_protocolo_via_whatsapp),
+             mais uma sub-linha na MESMA DIV/card com o contato (nome/telefone)
+             que recebe os "clientes com pendencias" pra conferir - so cadastro
+             por enquanto, sem canal de envio automatico ligado ainda (nao e
+             WhatsApp).
           2. Treeview com o site Principal/Fallback/Observacoes de cada UF
              do tj_catalog.json, com um botao pra trocar Principal<->Fallback
              da UF selecionada (edicao fica so em memoria ate Salvar).
@@ -649,6 +657,24 @@ class AutomacaoDriveApp(ctk.CTk):
         ctk.CTkLabel(linha_zap, text="Número:", text_color=TEXT_SECONDARY, width=60, anchor="w").pack(side="left")
         self.entry_numero_zap = ctk.CTkEntry(linha_zap, width=200)
         self.entry_numero_zap.pack(side="left", padx=(5, 0))
+
+        # --- Sub-secao: contato para envio das pendencias (mesma DIV/card
+        # acima - pedido explicito do usuario em 2026-08-04) - so o cadastro
+        # do contato por enquanto, sem canal de envio automatico ligado a
+        # ele ainda (nao sera WhatsApp).
+        ctk.CTkLabel(
+            card_zap, text="Contato para envio das pendências",
+            font=ctk.CTkFont(size=15, weight="bold"), text_color=TEXT_PRIMARY,
+        ).pack(anchor="w", padx=15, pady=(0, 8))
+
+        linha_pendencias = ctk.CTkFrame(card_zap, fg_color="transparent")
+        linha_pendencias.pack(fill="x", padx=15, pady=(0, 15))
+        ctk.CTkLabel(linha_pendencias, text="Nome:", text_color=TEXT_SECONDARY, width=60, anchor="w").pack(side="left")
+        self.entry_nome_pendencias = ctk.CTkEntry(linha_pendencias, width=260, placeholder_text="Nome do contato")
+        self.entry_nome_pendencias.pack(side="left", padx=(5, 25))
+        ctk.CTkLabel(linha_pendencias, text="Número:", text_color=TEXT_SECONDARY, width=60, anchor="w").pack(side="left")
+        self.entry_numero_pendencias = ctk.CTkEntry(linha_pendencias, width=200, placeholder_text="Fone do Contato")
+        self.entry_numero_pendencias.pack(side="left", padx=(5, 0))
 
         # --- Secao 2: sites por UF (Principal/Fallback/Observacoes) ------
         card_sites = ctk.CTkFrame(self.painel_config, fg_color=BG_CARD, corner_radius=8)
@@ -834,6 +860,19 @@ class AutomacaoDriveApp(ctk.CTk):
         self.entry_numero_zap.delete(0, tk.END)
         self.entry_numero_zap.insert(0, config_atual["whatsapp_numero"])
 
+        # .insert() (mesmo com string vazia) desativa o placeholder do
+        # CTkEntry pra sempre (customtkinter/ctk_entry.py: insert() chama
+        # _deactivate_placeholder() incondicionalmente) - confirmado ao vivo
+        # em 2026-08-04, o placeholder "Nome do contato"/"Fone do Contato"
+        # sumia mesmo com o campo vazio. So insere se tiver valor salvo de
+        # verdade; .delete() sozinho ja reativa o placeholder quando vazio.
+        self.entry_nome_pendencias.delete(0, tk.END)
+        if config_atual["pendencias_nome"]:
+            self.entry_nome_pendencias.insert(0, config_atual["pendencias_nome"])
+        self.entry_numero_pendencias.delete(0, tk.END)
+        if config_atual["pendencias_numero"]:
+            self.entry_numero_pendencias.insert(0, config_atual["pendencias_numero"])
+
         self.tree_sites_config.delete(*self.tree_sites_config.get_children())
         for uf in sorted(self._catalogo_config.keys()):
             self.tree_sites_config.insert("", "end", iid=uf, values=self._valores_linha_config(uf, self._catalogo_config[uf]))
@@ -850,6 +889,8 @@ class AutomacaoDriveApp(ctk.CTk):
         novo_config = {
             "whatsapp_nome": self.entry_nome_zap.get().strip(),
             "whatsapp_numero": self.entry_numero_zap.get().strip(),
+            "pendencias_nome": self.entry_nome_pendencias.get().strip(),
+            "pendencias_numero": self.entry_numero_pendencias.get().strip(),
             "ordem_sistemas": list(self._ordem_interna_config),
             "ordem_sistemas_ativa": self.var_modo_ordem_config.get() == "ordenado",
         }
@@ -865,8 +906,36 @@ class AutomacaoDriveApp(ctk.CTk):
         """Fecha o aplicativo imediatamente - unica forma de encerrar alem do X da janela."""
         self.destroy()
 
+    def _clique_botao_iniciar(self):
+        """
+        UNICO command do btn_iniciar - o rotulo/acao muda conforme o estado
+        (pedido explicito do usuario 2026-08-05):
+          - parado: "Iniciar" -> comeca a automacao (iniciar_automacao).
+          - rodando, nao pausado: "|| Pausar" -> pausa o mais rapido
+            possivel (controle_execucao.pausar(), checado dentro dos loops
+            de espera de cada automacao - eproc/PJe/e-SAJ/Projudi - nunca
+            no meio de uma acao atomica unica do Selenium).
+          - rodando, pausado: "> Continuar" -> retoma exatamente de onde
+            parou (controle_execucao.continuar()).
+        """
+        if not self._pipeline_rodando:
+            self.iniciar_automacao()
+            return
+        if controle_execucao.esta_pausado():
+            controle_execucao.continuar()
+            self.btn_iniciar.configure(text="|| Pausar")
+            self.lbl_status.configure(text="Status: Executando...", text_color="#4ADE80")
+            self.log("OK: automação retomada ('Continuar' clicado).")
+        else:
+            controle_execucao.pausar()
+            self.btn_iniciar.configure(text="> Continuar")
+            self.lbl_status.configure(text="Status: Pausado", text_color="#FBBF24")
+            self.log("AVISO: automação pausada pelo usuário - clique em '> Continuar' pra retomar.")
+
     def iniciar_automacao(self):
-        self.btn_iniciar.configure(state="disabled")
+        controle_execucao.reiniciar_para_nova_execucao()
+        self._pipeline_rodando = True
+        self.btn_iniciar.configure(text="|| Pausar")
         self.painel_imagem.pack_forget()
         self.painel_config.pack_forget()
         self.painel_memo.pack(fill="both", expand=True)
@@ -891,6 +960,10 @@ class AutomacaoDriveApp(ctk.CTk):
             self.after(0, lambda: self.finalizar(sucesso))
 
     def finalizar(self, sucesso):
+        self._pipeline_rodando = False
+        # Garante estado liberado pro proximo "Iniciar" - nunca deixa uma
+        # pausa de uma execucao anterior vazando pra proxima.
+        controle_execucao.reiniciar_para_nova_execucao()
         self.lbl_status.configure(
             text="Status: Concluído" if sucesso else "Status: Erro",
             text_color="#4ADE80" if sucesso else "#F87171",

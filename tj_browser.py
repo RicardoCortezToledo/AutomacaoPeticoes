@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 
 from selenium import webdriver
 from selenium.webdriver.edge.options import Options
@@ -20,7 +21,9 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import Select, WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
+import controle_execucao
 import pin_certificado
+import extrair_endereco
 import verificar_minuta
 
 DEBUG_PORT = "9222"
@@ -41,15 +44,26 @@ DEBUG_PORT = "9222"
 CLASSIFICACAO_DOCUMENTOS_ESAJ = [
     ("PROCURACAO", "Procuração"),
     ("DOCUMENTOS PESSOAIS", "Documentos Pessoais"),
+    ("DOCUMENTO PESSOAL", "Documentos Pessoais"),
     ("DECLARACAO DE HIPOSSUFICIENCIA", "Justiça Gratuita"),
     ("AUTORIZACAO DE QUEBRA DE SIGILO BANCARIO", "Documentos Pessoais"),
-    ("EXTRATOS BANCARIOS", "Documentos Sigilosos"),
+    ("EXTRATOS BANCARIOS", "Documentos Pessoais"),
     ("COMPROVANTE DE RESIDENCIA", "Comprovante de Residência"),
+    ("PRINTS DAS PLATAFORMAS", "Documentação"),
     # Confirmado pelo usuario em 2026-08-02 (cliente José Carlos Duarte
     # Aureliano): pega arquivos como 'Documento Pessoal.pdf' (singular, nao
     # bate com 'DOCUMENTOS PESSOAIS' acima) e 'Documentos de Apoio.pdf'.
     ("DOCUMENTO", "Documento 1"),
     ("PRINT", "Captura de Tela - Print"),
+]
+
+# O combo e-SAJ nem sempre oferece "Comprovante de Residencia". A regra e
+# da plataforma, nao de um tribunal especifico: se a primeira pesquisa
+# voltar vazia, usa imediatamente o tipo amplo confirmado pelo usuario.
+# Se a pesquisa da primeira tentativa voltar vazia, usa imediatamente o tipo
+# amplo confirmado pelo usuario, sem repetir a busca que acabou de falhar.
+CLASSIFICACAO_DOCUMENTOS_ESAJ_FALLBACK = [
+    ("COMPROVANTE DE RESIDENCIA", "Documentos Pessoais"),
 ]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROFILE_DIR = os.path.join(BASE_DIR, "edge_profile")
@@ -353,6 +367,7 @@ def _sessao_ja_autenticada(driver, timeout=10):
     """
     fim = time.time() + timeout
     while time.time() < fim:
+        controle_execucao.verificar_pausa()
         if driver.find_elements(By.ID, "certificados"):
             return False
         if driver.find_elements(By.ID, "dropdownCriarPeticaoInicial"):
@@ -500,11 +515,20 @@ def _preparar_arquivos_upload_esaj(caminhos_originais, log=print):
     caminhos_finais = []
     for caminho in caminhos_originais:
         nome = os.path.basename(caminho)
-        if _RE_EMOJI_MARCADOR_ARQUIVO.search(nome):
-            novo_nome = re.sub(r"\s{2,}", " ", _RE_EMOJI_MARCADOR_ARQUIVO.sub("", nome)).strip(" -")
+        nome_sem_marcador = re.sub(
+            r"^[^A-Za-z0-9]*CONFERIDO[\s\-–—:]*",
+            "",
+            nome,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        if nome_sem_marcador != nome or _RE_EMOJI_MARCADOR_ARQUIVO.search(nome):
+            novo_nome = re.sub(
+                r"\s{2,}", " ", _RE_EMOJI_MARCADOR_ARQUIVO.sub("", nome_sem_marcador)
+            ).strip(" -")
             novo_caminho = os.path.join(dir_temp, novo_nome)
             shutil.copy2(caminho, novo_caminho)
-            log(f"   '{nome}' tem emoji de marcador no nome - copia sanitizada: '{novo_nome}'")
+            log(f"   '{nome}' tem marcador de controle no nome - copia de upload: '{novo_nome}'")
             caminhos_finais.append(novo_caminho)
         else:
             caminhos_finais.append(caminho)
@@ -520,29 +544,203 @@ def _li_do_documento_esaj(driver, nome_arquivo, timeout=15):
     return WebDriverWait(driver, timeout).until(EC.presence_of_element_located((By.XPATH, xpath)))
 
 
-def definir_como_peticao(driver, nome_arquivo, log=print, timeout=15):
+def _documento_principal_esaj(driver, nome_arquivo=None):
+    """Retorna True se ja existe Peticao principal (e, opcionalmente, se e o arquivo esperado)."""
+    links = driver.find_elements(
+        By.CSS_SELECTOR,
+        ".documentos-digitais__list__item__principal a[aria-label^='Baixar arquivo']",
+    )
+    if not links:
+        return False
+    if not nome_arquivo:
+        return True
+    esperado = verificar_minuta._sem_acento(nome_arquivo).strip().upper()
+    return any(
+        esperado in verificar_minuta._sem_acento(link.get_attribute("aria-label") or "").upper()
+        for link in links
+    )
+
+
+def _li_documento_esaj_se_existir(driver, nome_arquivo):
+    xpath = (
+        f"//a[contains(@aria-label, 'Baixar arquivo') and contains(@aria-label, \"{nome_arquivo}\")]"
+        "/ancestor::li[contains(@class,'card-doc__list__item')]"
+    )
+    elementos = driver.find_elements(By.XPATH, xpath)
+    return elementos[0] if elementos else None
+
+
+def peticao_esaj_aberta_corresponde_a_pasta(driver, pasta_cliente):
+    """Confirma pelo nome dos PDFs que a peticao aberta e do cliente atual."""
+    if "/petpg/peticoes/inicial/" not in (driver.current_url or "").lower():
+        return False
+    nomes_tela = {
+        verificar_minuta._sem_acento(
+            (link.get_attribute("aria-label") or "").removeprefix("Baixar arquivo ")
+        ).strip().upper()
+        for link in driver.find_elements(By.CSS_SELECTOR, "a[aria-label^='Baixar arquivo']")
+    }
+    nomes_pasta = {
+        verificar_minuta._sem_acento(
+            re.sub(r"\s{2,}", " ", _RE_EMOJI_MARCADOR_ARQUIVO.sub("", nome)).strip(" -")
+        ).strip().upper()
+        for nome in os.listdir(pasta_cliente)
+        if nome.lower().endswith(".pdf")
+    }
+    # A Minuta e a identidade mais forte. Exige tambem um segundo PDF para
+    # nao confundir duas peticoes vazias/antigas do mesmo navegador.
+    intersecao = nomes_tela & nomes_pasta
+    return len(intersecao) >= 2 and any("MINUTA" in nome for nome in intersecao)
+
+
+def _controle_definir_como_peticao(li):
+    """Acha o controle laranja pelo title antigo OU pelo span/texto visto no TJAL."""
+    candidatos = li.find_elements(By.CSS_SELECTOR, "button, a, span")
+    for elemento in candidatos:
+        texto = verificar_minuta._sem_acento(elemento.text or "").strip().upper()
+        titulo = verificar_minuta._sem_acento(elemento.get_attribute("title") or "").strip().upper()
+        classe = verificar_minuta._sem_acento(elemento.get_attribute("class") or "").strip().upper()
+        if (
+            "DEFINIR COMO PETICAO" in texto
+            or "DEFINE ARQUIVO" in titulo
+            or "DEFINIR-COMO-PETICAO" in classe
+        ):
+            if elemento.tag_name.lower() == "span":
+                ancestrais = elemento.find_elements(By.XPATH, "ancestor::button[1] | ancestor::a[1]")
+                if ancestrais:
+                    return ancestrais[0]
+            return elemento
+    return None
+
+
+def aguardar_uploads_esaj_concluidos(driver, nomes_arquivos, log=print, timeout_por_tentativa=45):
+    """Espera os cards e os controles 'Definir como peticao' de verdade.
+
+    O send_keys apenas inicia os uploads. Para nove PDFs no TJAL, os cards
+    terminaram de montar depois do antigo timeout de 15s. Agora sao feitas
+    tres esperas longas, sempre relendo o DOM do Angular.
+    """
+    ultimo_estado = ""
+
+    def _pronto(d):
+        nonlocal ultimo_estado
+        principal_ja_definida = _documento_principal_esaj(d)
+        encontrados = 0
+        controles = 0
+        faltantes = []
+        for nome in nomes_arquivos:
+            if _documento_principal_esaj(d, nome):
+                encontrados += 1
+                continue
+            li = _li_documento_esaj_se_existir(d, nome)
+            if li is None:
+                faltantes.append(nome)
+                continue
+            encontrados += 1
+            if _controle_definir_como_peticao(li) is not None:
+                controles += 1
+        ultimo_estado = (
+            f"{encontrados}/{len(nomes_arquivos)} arquivos visiveis; "
+            f"{controles} controles 'Definir como peticao'; faltantes={faltantes[:3]}"
+        )
+        # Antes de definir a minuta, o TJAL mostra o controle em TODOS os
+        # cards. Depois que uma peticao ja foi definida, os controles somem;
+        # nesse caso basta confirmar que todos os arquivos estao presentes.
+        if encontrados != len(nomes_arquivos):
+            return False
+        if principal_ja_definida:
+            return True
+        return controles == len(nomes_arquivos)
+
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            WebDriverWait(driver, timeout_por_tentativa).until(_pronto)
+            log(f"  OK: uploads do e-SAJ concluidos e DOM pronto ({ultimo_estado}).")
+            return True
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"  AVISO: uploads do e-SAJ ainda processando (espera {tentativa}/3): "
+                f"{ultimo_estado}. Vou aguardar mais."
+            )
+            time.sleep(2 * tentativa)
+    raise RuntimeError(
+        "uploads do e-SAJ nao ficaram prontos apos 3 esperas: "
+        f"{ultimo_estado}; {ultimo_erro}"
+    )
+
+
+def definir_como_peticao(driver, nome_arquivo, log=print, timeout=30):
     """Clica 'Definir como peticao' pro documento 'nome_arquivo' (normalmente a MINUTA)."""
-    xpath = f"//button[contains(@title, 'Define arquivo') and contains(@title, \"{nome_arquivo}\")]"
-    botao = WebDriverWait(driver, timeout).until(EC.element_to_be_clickable((By.XPATH, xpath)))
-    botao.click()
-    log(f"  OK: '{nome_arquivo}' definido como peticao.")
+    if _documento_principal_esaj(driver, nome_arquivo):
+        log(f"  OK: '{nome_arquivo}' ja esta definido como peticao; nao vou repetir o clique.")
+        return True
+
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            li = _li_do_documento_esaj(driver, nome_arquivo, timeout=timeout)
+            controle = WebDriverWait(driver, timeout).until(
+                lambda _d: _controle_definir_como_peticao(li)
+            )
+            controle.click()
+            WebDriverWait(driver, timeout).until(
+                lambda d: _documento_principal_esaj(d, nome_arquivo)
+            )
+            log(f"  OK: '{nome_arquivo}' definido como peticao.")
+            return True
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"  AVISO: 'Definir como peticao' ainda nao confirmou para '{nome_arquivo}' "
+                f"(tentativa {tentativa}/3): {e}"
+            )
+            time.sleep(1.5 * tentativa)
+    raise RuntimeError(
+        f"nao consegui definir '{nome_arquivo}' como peticao apos 3 tentativas: {ultimo_erro}"
+    )
 
 
-def classificar_documento_esaj(driver, nome_arquivo, tipo_documento, log=print, timeout=15):
+def classificar_documento_esaj(
+    driver,
+    nome_arquivo,
+    tipo_documento,
+    log=print,
+    timeout=15,
+    max_tentativas=3,
+):
     """
     Define o 'Tipo do documento' (ui-select da AngularJS, nao e um <select>
     nativo) do card de 'nome_arquivo' para 'tipo_documento' (texto exato de
     uma das opcoes). Escopado pelo <li> do proprio documento pra nao arriscar
     mexer em outro ui-select da mesma pagina.
     """
+    def _tipo_atual(li_atual):
+        """Le SOMENTE o combo; nunca o nome/texto inteiro do card."""
+        try:
+            toggle_atual = li_atual.find_element(By.CSS_SELECTOR, ".ui-select-toggle")
+            texto = re.sub(r"\s+", " ", toggle_atual.text or "").strip()
+        except Exception:
+            return None
+        normalizado = verificar_minuta._sem_acento(texto).strip().upper()
+        if not normalizado or normalizado == "TIPO DO DOCUMENTO":
+            return None
+        return texto
+
     ultimo_erro = None
-    for tentativa in range(1, 4):
+    max_tentativas = max(1, int(max_tentativas))
+    for tentativa in range(1, max_tentativas + 1):
         try:
             # Reacha o card inteiro: o Angular substitui o <li> depois de
             # cada classificacao e qualquer referencia anterior fica stale.
             li = _li_do_documento_esaj(driver, nome_arquivo, timeout=timeout)
-            texto_card = verificar_minuta._sem_acento(li.text).upper()
-            if verificar_minuta._sem_acento(tipo_documento).upper() in texto_card:
+            tipo_atual = _tipo_atual(li)
+            if (
+                tipo_atual
+                and verificar_minuta._sem_acento(tipo_atual).strip().upper()
+                == verificar_minuta._sem_acento(tipo_documento).strip().upper()
+            ):
                 log(f"  OK: '{nome_arquivo}' ja estava classificado como '{tipo_documento}'.")
                 return True
 
@@ -569,27 +767,91 @@ def classificar_documento_esaj(driver, nome_arquivo, tipo_documento, log=print, 
                 opcao.click()
             except Exception:
                 driver.execute_script("arguments[0].click();", opcao)
+
+            # O clique sem excecao nao basta: espera o Angular substituir o
+            # placeholder pelo valor escolhido e relê o card do zero.
+            confirmado = WebDriverWait(driver, timeout).until(
+                lambda d: (
+                    lambda atual: atual
+                    and verificar_minuta._sem_acento(atual).strip().upper()
+                    == verificar_minuta._sem_acento(tipo_documento).strip().upper()
+                )(_tipo_atual(_li_do_documento_esaj(d, nome_arquivo, timeout=2)))
+            )
+            if not confirmado:
+                raise RuntimeError(f"combo continuou sem confirmar '{tipo_documento}'")
             log(f"  OK: '{nome_arquivo}' classificado como '{tipo_documento}'.")
             return True
         except Exception as e:
             ultimo_erro = e
             log(
                 f"  AVISO: classificacao de '{nome_arquivo}' falhou na tentativa "
-                f"{tentativa}/3: {e} - vou reler o card e tentar outra estrategia."
+                f"{tentativa}/{max_tentativas}: {e}."
             )
-            time.sleep(1.5 * tentativa)
+            if tentativa < max_tentativas:
+                log("  Vou reler o card e tentar outra estrategia.")
+                time.sleep(1.5 * tentativa)
 
-    log(f"  AVISO: opcao '{tipo_documento}' nao aplicada a '{nome_arquivo}' apos 3 tentativas: {ultimo_erro}")
+    log(
+        f"  AVISO: opcao '{tipo_documento}' nao aplicada a '{nome_arquivo}' "
+        f"apos {max_tentativas} tentativa(s): {ultimo_erro}"
+    )
     return False
 
 
+def validar_classificacao_documentos_esaj(driver, nomes_arquivos):
+    """Impede sucesso falso se algum combo conhecido continuar no placeholder."""
+    pendentes = []
+    for nome in nomes_arquivos:
+        tipos_aceitos = _tipos_documento_esaj(nome)
+        if not tipos_aceitos:
+            continue
+        li = _li_documento_esaj_se_existir(driver, nome)
+        if li is None:
+            pendentes.append(f"{nome}: card nao encontrado")
+            continue
+        try:
+            texto_combo = re.sub(
+                r"\s+", " ", li.find_element(By.CSS_SELECTOR, ".ui-select-toggle").text or ""
+            ).strip()
+        except Exception:
+            texto_combo = ""
+        atual_normalizado = verificar_minuta._sem_acento(texto_combo).strip().upper()
+        aceitos_normalizados = {
+            verificar_minuta._sem_acento(tipo).strip().upper()
+            for tipo in tipos_aceitos
+        }
+        if atual_normalizado not in aceitos_normalizados:
+            pendentes.append(
+                f"{nome}: atual='{texto_combo or 'Tipo do documento'}', "
+                f"esperado um de {tipos_aceitos}"
+            )
+    if pendentes:
+        raise RuntimeError(
+            "classificacao do e-SAJ ainda incompleta: " + "; ".join(pendentes)
+        )
+    return True
+
+
 def _tipo_documento_padrao_esaj(nome_arquivo):
-    """Tipo do documento e-SAJ pro nome de arquivo padrao da pasta do cliente, ou None se nao reconhecido."""
+    """Tipo e-SAJ por nome de arquivo, igual para qualquer tribunal e-SAJ."""
     nome_normalizado = verificar_minuta._sem_acento(nome_arquivo).upper()
     for chave, tipo in CLASSIFICACAO_DOCUMENTOS_ESAJ:
         if chave in nome_normalizado:
             return tipo
     return None
+
+
+def _tipos_documento_esaj(nome_arquivo):
+    """Retorna o tipo principal e os fallbacks da plataforma e-SAJ."""
+    principal = _tipo_documento_padrao_esaj(nome_arquivo)
+    if not principal:
+        return []
+    tipos = [principal]
+    nome_normalizado = verificar_minuta._sem_acento(nome_arquivo).upper()
+    for chave, fallback in CLASSIFICACAO_DOCUMENTOS_ESAJ_FALLBACK:
+        if chave in nome_normalizado and fallback not in tipos:
+            tipos.append(fallback)
+    return tipos
 
 
 def enviar_e_classificar_documentos_esaj(driver, pasta_cliente, log=print):
@@ -611,8 +873,20 @@ def enviar_e_classificar_documentos_esaj(driver, pasta_cliente, log=print):
     caminhos = _preparar_arquivos_upload_esaj(caminhos, log=log)
     nomes_pdf = [os.path.basename(c) for c in caminhos]
 
-    enviar_documentos(driver, caminhos, log=log)
-    time.sleep(2)
+    # Retomada idempotente: se a MessageBox apareceu depois do upload, nao
+    # envia os mesmos PDFs de novo. Envia somente arquivos que realmente
+    # ainda nao aparecem nem nos cards nem como Peticao principal.
+    faltantes = [
+        caminho for caminho in caminhos
+        if not _documento_principal_esaj(driver, os.path.basename(caminho))
+        and _li_documento_esaj_se_existir(driver, os.path.basename(caminho)) is None
+    ]
+    if faltantes:
+        enviar_documentos(driver, faltantes, log=log)
+    else:
+        log("  OK: todos os documentos ja estao na tela do e-SAJ; retomando sem reenviar arquivos.")
+
+    aguardar_uploads_esaj_concluidos(driver, nomes_pdf, log=log)
 
     nome_minuta = next(
         (n for n in nomes_pdf if "MINUTA" in verificar_minuta._sem_acento(n).upper()), None
@@ -625,21 +899,46 @@ def enviar_e_classificar_documentos_esaj(driver, pasta_cliente, log=print):
     for nome in nomes_pdf:
         if nome == nome_minuta:
             continue
-        tipo = _tipo_documento_padrao_esaj(nome)
-        if tipo:
-            classificar_documento_esaj(driver, nome, tipo, log=log)
+        tipos = _tipos_documento_esaj(nome)
+        if tipos:
+            aplicado = False
+            for indice, tipo in enumerate(tipos):
+                # Havendo fallback confirmado, a opcao principal recebe uma
+                # unica tentativa curta. Se falhar, passa direto ao fallback.
+                tem_fallback = len(tipos) > 1
+                aplicado = classificar_documento_esaj(
+                    driver,
+                    nome,
+                    tipo,
+                    log=log,
+                    timeout=5 if tem_fallback and indice == 0 else 15,
+                    max_tentativas=1 if tem_fallback else 3,
+                )
+                if aplicado:
+                    break
+                if indice + 1 < len(tipos):
+                    log(
+                        f"  AVISO: '{tipo}' nao existe/nao confirmou para '{nome}'; "
+                        f"usando imediatamente o fallback '{tipos[indice + 1]}'."
+                    )
         else:
             log(f"  AVISO: '{nome}' nao bate com nenhum padrao conhecido - Tipo do documento nao foi definido.")
 
+    validar_classificacao_documentos_esaj(
+        driver,
+        [nome for nome in nomes_pdf if nome != nome_minuta],
+    )
+    log("  OK: validacao final confirmou todos os Tipos do documento conhecidos no combo real.")
+
 
 # ---------------------------------------------------------------------
-# Dados do processo (Foro/Competencia/Classe/Assunto) - e-SAJ TJSP
+# Dados do processo (Foro/Competencia/Classe/Assunto) - motor e-SAJ
 # ---------------------------------------------------------------------
 # Tudo confirmado ao vivo em 2026-08-02 (cliente José Carlos Duarte
 # Aureliano, e-SAJ-TJSP) contra o formulario NOVO de Peticao Inicial
 # (URL /petpg/peticoes/inicial/..., diferente da tela mais simples so-de-
 # documentos validada em 2026-07-26 com a Elisa Fernandes) - esse formulario
-# novo TAMBEM exige preencher Foro/Competencia/Classe/Assunto e as Partes
+# e-SAJ exige preencher Foro/Competencia/Classe/Assunto e as Partes
 # (Polo Ativo/Passivo) na mesma tela, o que enviar_e_classificar_documentos_esaj
 # (fluxo antigo) nunca precisou fazer.
 
@@ -718,8 +1017,35 @@ def _selecionar_ui_select_esaj(driver, id_campo, texto_busca, log=print, timeout
 
 def _selecionar_ui_select_esaj_uma_vez(driver, id_campo, texto_busca, log=print, timeout=15):
     """Uma tentativa completa; sempre relocaliza o ui-select Angular."""
-    campo = WebDriverWait(driver, timeout).until(EC.presence_of_element_located((By.ID, id_campo)))
-    container = campo.find_element(By.XPATH, "ancestor::div[contains(@class,'ui-select-container')]")
+    def _elemento_e_container(d):
+        # Há dois formatos no MESMO e-SAJ:
+        # - Estado civil: o id fica no div.ui-select-container visível;
+        # - Foro/Competência/Classe/Assunto: o id fica no input de pesquisa,
+        #   que permanece oculto enquanto o combo está fechado.
+        # A visibilidade relevante é a do contêiner, nunca a do elemento que
+        # por acaso recebeu o id.
+        for elemento_candidato in d.find_elements(By.ID, id_campo):
+            classes_candidato = (
+                elemento_candidato.get_attribute("class") or ""
+            ).split()
+            try:
+                container_candidato = (
+                    elemento_candidato
+                    if "ui-select-container" in classes_candidato
+                    else elemento_candidato.find_element(
+                        By.XPATH,
+                        "ancestor::div[contains(@class,'ui-select-container')][1]",
+                    )
+                )
+            except Exception:
+                continue
+            if container_candidato.is_displayed():
+                return elemento_candidato, container_candidato
+        return False
+
+    elemento, container = WebDriverWait(driver, timeout).until(
+        _elemento_e_container
+    )
     match = container.find_element(By.CSS_SELECTOR, ".ui-select-match")
 
     if (match.get_attribute("disabled") or "").strip():
@@ -728,9 +1054,115 @@ def _selecionar_ui_select_esaj_uma_vez(driver, id_campo, texto_busca, log=print,
             "Foro -> Competencia -> Classe -> Assunto ainda nao preenchido."
         )
 
-    match.click()
-    campo.clear()
-    campo.send_keys(texto_busca)
+    alvo_norm = verificar_minuta._sem_acento(texto_busca).strip().upper()
+
+    def _valor_confirmado(texto_visivel, texto_opcao=None):
+        """Aceita os rótulos resumidos que o ui-select mostra após o clique.
+
+        Exemplo real: a opção da Classe contém toda a árvore processual, mas
+        o campo fechado exibe somente ``7 - Procedimento Comum Cível``. A
+        seleção está correta quando o alvo aparece no rótulo visível ou
+        quando o rótulo visível é a parte final da opção efetivamente clicada.
+        """
+        visivel_norm = verificar_minuta._sem_acento(
+            texto_visivel or ""
+        ).strip().upper()
+        if not visivel_norm:
+            return False
+        if alvo_norm == visivel_norm or alvo_norm in visivel_norm:
+            return True
+        if texto_opcao:
+            opcao_norm = verificar_minuta._sem_acento(
+                texto_opcao
+            ).strip().upper()
+            return bool(
+                opcao_norm
+                and (
+                    visivel_norm == opcao_norm
+                    or visivel_norm in opcao_norm
+                    or opcao_norm in visivel_norm
+                )
+            )
+        return False
+
+    texto_atual = verificar_minuta._sem_acento(match.text or "").strip().upper()
+    if _valor_confirmado(texto_atual):
+        log(f"   OK: campo '{id_campo}' já estava em '{match.text.strip()}'.")
+        return True
+
+    # Alguns ui-select do cadastro de partes (especialmente Estado civil)
+    # exibem todas as opções, mas mantêm o input de pesquisa tecnicamente
+    # presente e não-interagível. Primeiro abre e procura a opção diretamente
+    # nas linhas; só usa o input se o alvo exato não estiver renderizado.
+    try:
+        match.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", match)
+
+    def _todas_opcoes(raiz):
+        return raiz.find_elements(By.CSS_SELECTOR, ".ui-select-choices-row")
+
+    try:
+        WebDriverWait(driver, min(timeout, 0.8)).until(
+            lambda _d: len(_todas_opcoes(container)) > 0
+        )
+    except Exception:
+        pass
+
+    opcoes_renderizadas = _todas_opcoes(container)
+    exata_renderizada = next(
+        (
+            opcao
+            for opcao in opcoes_renderizadas
+            if verificar_minuta._sem_acento(opcao.text).strip().upper() == alvo_norm
+        ),
+        None,
+    )
+    if exata_renderizada is not None:
+        texto_escolhido = exata_renderizada.text.strip()
+        verificar_minuta.proibir_juizado_especial(texto_escolhido, log=log)
+        driver.execute_script(
+            "arguments[0].scrollIntoView({block:'nearest'}); arguments[0].click();",
+            exata_renderizada,
+        )
+        WebDriverWait(driver, timeout).until(
+            lambda _d: _valor_confirmado(
+                container.find_element(By.CSS_SELECTOR, ".ui-select-match").text,
+                texto_escolhido,
+            )
+        )
+        log(f"   OK: campo '{id_campo}' = '{texto_escolhido}'.")
+        return True
+
+    campo = WebDriverWait(container, timeout).until(
+        lambda raiz: next(
+            (
+                e for e in raiz.find_elements(By.CSS_SELECTOR, "input[type='search']")
+                if e.is_displayed() and e.is_enabled()
+            ),
+            False,
+        )
+    )
+    try:
+        campo.clear()
+        campo.send_keys(texto_busca)
+    except Exception:
+        # Dispara os eventos que o AngularJS escuta sem depender de clear(),
+        # que lança ElementNotInteractable em alguns temas e-SAJ.
+        driver.execute_script(
+            """
+            const campo = arguments[0], valor = arguments[1];
+            campo.focus();
+            const setter = Object.getOwnPropertyDescriptor(
+                window.HTMLInputElement.prototype, 'value'
+            ).set;
+            setter.call(campo, valor);
+            campo.dispatchEvent(new Event('input', {bubbles:true}));
+            campo.dispatchEvent(new Event('change', {bubbles:true}));
+            """,
+            campo,
+            texto_busca,
+        )
 
     def _opcoes_visiveis(d):
         return [li for li in container.find_elements(By.CSS_SELECTOR, ".ui-select-choices-row") if li.is_displayed()]
@@ -749,7 +1181,6 @@ def _selecionar_ui_select_esaj_uma_vez(driver, id_campo, texto_busca, log=print,
         o for o in _opcoes_visiveis(driver)
         if not any(t in verificar_minuta._sem_acento(o.text).upper() for t in verificar_minuta.TERMOS_JUIZADO_ESPECIAL_PROIBIDOS)
     ]
-    alvo_norm = verificar_minuta._sem_acento(texto_busca).strip().upper()
     exato = next((o for o in opcoes if verificar_minuta._sem_acento(o.text).strip().upper() == alvo_norm), None)
 
     if exato:
@@ -767,7 +1198,16 @@ def _selecionar_ui_select_esaj_uma_vez(driver, id_campo, texto_busca, log=print,
     texto_escolhido = escolhida.text
     verificar_minuta.proibir_juizado_especial(texto_escolhido, log=log)
 
-    escolhida.click()
+    try:
+        escolhida.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", escolhida)
+    WebDriverWait(driver, timeout).until(
+        lambda _d: _valor_confirmado(
+            container.find_element(By.CSS_SELECTOR, ".ui-select-match").text,
+            texto_escolhido,
+        )
+    )
     log(f"   OK: campo '{id_campo}' = '{texto_escolhido}'.")
     return True
 
@@ -873,17 +1313,255 @@ def determinar_foro_esaj_sp(driver, cep_autor, valor_causa_str, log=print):
     return consultar_foro_regional_por_cep_tjsp(driver, cep_autor, log=log)
 
 
-CLASSE_ESAJ_PADRAO = "Procedimento Comum Civel"
+COMPETENCIA_ESAJ_PADRAO = "Cível"
+CLASSE_ESAJ_PADRAO = "Procedimento Comum Cível"
 
-# Assunto pras nossas acoes de Ludopatia (restituicao de valores C/C
-# indenizacao por danos morais) - confirmado ao vivo em 2026-08-02: a
-# arvore de assuntos do e-SAJ NAO tem 'Dano material' nem 'Jogo' (termos
-# usados no eproc - ver eproc_peticionar.TEXTO_ASSUNTO/TEXTO_ASSUNTO_FALLBACK,
-# convencao DIFERENTE, nao reaproveitar aqui), mas tem exatamente
-# 'Indenização por Dano Moral' (899-DIREITO CIVIL / 10433), que bate bem
-# com o titulo da acao na minuta ("AÇÃO DE RESTITUIÇÃO DE VALORES C/C
-# INDENIZAÇÃO POR DANOS MORAIS").
-ASSUNTO_ESAJ_PADRAO = "Indenização por Dano Moral"
+# Ordem universal dos assuntos de Ludopatia para todos os e-SAJ: qualquer
+# variacao de Jogo primeiro; Dano material somente como fallback. Nao usar
+# mais Dano Moral nem permitir que uma sugestao automatica do portal mude
+# essa prioridade.
+ASSUNTOS_ESAJ_LUDOPATIA = (
+    "Jogos/Sorteios/Promoções comerciais",
+    "Jogo e Aposta",
+    "Indenização por Dano Material",
+    "Dano material",
+)
+
+
+def _abrir_secao_dados_processo_esaj(driver, log=print, timeout=15):
+    """Abre 'DADOS PARA O PROCESSO > Informar' e confirma o formulario."""
+    if any(
+        elemento.is_displayed()
+        for elemento in driver.find_elements(By.ID, "selectLocalidade")
+    ):
+        log("   OK: formulario 'Dados para o Processo' ja esta aberto.")
+        return True
+
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            botoes = [
+                botao
+                for botao in driver.find_elements(
+                    By.CSS_SELECTOR, "button.botao-editar-dados-basicos"
+                )
+                if botao.is_displayed()
+            ]
+            if not botoes:
+                botoes = [
+                    botao
+                    for botao in driver.find_elements(
+                        By.XPATH,
+                        "//button[normalize-space(.)='Informar' or contains(normalize-space(.), 'Informar')]",
+                    )
+                    if botao.is_displayed()
+                ]
+            if not botoes:
+                raise RuntimeError("botao 'Informar' nao encontrado")
+
+            botao = botoes[0]
+            driver.execute_script(
+                "arguments[0].scrollIntoView({block:'center'});", botao
+            )
+            try:
+                botao.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", botao)
+
+            WebDriverWait(driver, timeout).until(
+                EC.presence_of_element_located((By.ID, "selectLocalidade"))
+            )
+            log("   OK: 'DADOS PARA O PROCESSO > Informar' clicado; formulario aberto.")
+            return True
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"   AVISO: nao consegui abrir 'Dados para o Processo' "
+                f"(tentativa {tentativa}/3): {_mensagem_curta_generica(e)}"
+            )
+            time.sleep(1.5 * tentativa)
+    raise RuntimeError(
+        "PAROU: falha ao clicar em 'DADOS PARA O PROCESSO > Informar' "
+        f"apos 3 tentativas: {_mensagem_curta_generica(ultimo_erro)}"
+    )
+
+
+def dados_processo_esaj_ja_preenchidos(driver, dados):
+    """Reconhece o resumo salvo para não reabrir/resetar Dados do Processo."""
+    botoes = driver.find_elements(
+        By.CSS_SELECTOR, "button[aria-label='Informar Dados para o processo']"
+    )
+    if not botoes:
+        return False
+    try:
+        painel = botoes[0].find_element(
+            By.XPATH, "ancestor::div[contains(@class,'panel-cadastro-peticionamento')][1]"
+        )
+        texto = verificar_minuta._sem_acento(painel.text or "").upper()
+    except Exception:
+        return False
+    cidade = verificar_minuta._sem_acento(dados.get("cidade") or "").upper()
+    valor = re.sub(r"\D", "", dados.get("valor_causa") or "")
+    texto_digitos = re.sub(r"\D", "", texto)
+    return bool(
+        cidade
+        and cidade in texto
+        and "CIVEL" in texto
+        and "PROCEDIMENTO COMUM CIVEL" in texto
+        and ("JOGOS" in texto or "INDENIZACAO POR DANO MORAL" in texto)
+        and (not valor or valor in texto_digitos)
+    )
+
+
+def _determinar_foro_esaj(driver, dados, log=print):
+    """Determina o foro pelos dados do caso, sem ramificar pelo tribunal.
+
+    A interface Selenium permanece a mesma em todo e-SAJ. A única regra
+    especial aqui é territorial: a cidade de São Paulo possui Foros
+    Regionais e regra de valor/CEP, independentemente de qual sistema
+    eletrônico esteja sendo usado. As demais cidades usam a comarca
+    extraída da minuta.
+    """
+    cidade = (dados.get("cidade") or "").strip()
+    cidade_normalizada = verificar_minuta._sem_acento(cidade).upper()
+    if cidade_normalizada == "SAO PAULO":
+        return determinar_foro_esaj_sp(
+            driver, dados.get("cep_autor"), dados.get("valor_causa"), log=log
+        )
+    return cidade or None
+
+
+def _selecionar_primeiro_tipo_disponivel_esaj(
+    driver, id_campo, candidatos, log=print
+):
+    """Tenta textos padronizados na mesma interface, sem testar UF/site."""
+    for candidato in candidatos:
+        if _selecionar_ui_select_esaj(
+            driver, id_campo, candidato, log=log, timeout=6
+        ):
+            return candidato
+        log(
+            f"   AVISO: '{candidato}' nao apareceu em '{id_campo}'; "
+            "tentando o proximo texto padrao do e-SAJ."
+        )
+    return None
+
+
+def _salvar_painel_aberto_esaj(
+    driver,
+    log=print,
+    timeout=20,
+    documento_parte=None,
+):
+    """Salva o painel e só confirma parte sem validação vermelha.
+
+    Antes, bastava o CPF/CNPJ aparecer no resumo. O e-SAJ também cria esse
+    resumo quando o formulário permanece inválido e acrescenta nele "Erros
+    de preenchimento"; isso produzia falso positivo e liberava o protocolo.
+    """
+    botoes = [
+        botao
+        for botao in driver.find_elements(
+            By.CSS_SELECTOR,
+            "button[aria-label='Salvar edições e recolher painel']",
+        )
+        if botao.is_displayed()
+    ]
+    if not botoes:
+        if documento_parte and _parte_esaj_ja_adicionada(driver, documento_parte):
+            if _parte_esaj_tem_erros(driver, documento_parte):
+                raise RuntimeError(
+                    f"parte {documento_parte} continua com 'Erros de preenchimento' e o painel não está aberto"
+                )
+            return True
+        raise RuntimeError("botao 'Salvar edições e recolher painel' não encontrado")
+
+    botao = botoes[-1]
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", botao)
+    try:
+        botao.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", botao)
+
+    if documento_parte:
+        time.sleep(0.35)
+        # Não basta o documento já existir: na edição ele já estava no card
+        # antes do clique. Aguarda o formulário realmente recolher OU uma
+        # validação vermelha aparecer. Isso elimina o falso "parte salva".
+        def _resultado_salvamento(d):
+            botoes_abertos = [
+                e for e in d.find_elements(
+                    By.CSS_SELECTOR,
+                    "button[aria-label='Salvar edições e recolher painel']",
+                ) if e.is_displayed()
+            ]
+            formularios_partes_abertos = [
+                e for e in d.find_elements(
+                    By.CSS_SELECTOR, "select[id^='selectTipoParte_']"
+                ) if e.is_displayed()
+            ]
+            if botoes_abertos or formularios_partes_abertos:
+                try:
+                    ancora_painel = (
+                        botoes_abertos[-1]
+                        if botoes_abertos
+                        else formularios_partes_abertos[-1]
+                    )
+                    painel_atual = ancora_painel.find_element(
+                        By.XPATH,
+                        "ancestor::*[contains(@class,'polo__person__list__item')][1]",
+                    )
+                except Exception:
+                    painel_atual = d
+                erros_abertos = _textos_erros_visiveis_esaj(d, raiz=painel_atual)
+                if erros_abertos:
+                    return ("erro", erros_abertos)
+                return False
+            if _parte_esaj_ja_adicionada(d, documento_parte):
+                return ("card", [])
+            return False
+
+        resultado = WebDriverWait(driver, timeout).until(_resultado_salvamento)
+        if resultado[0] == "erro":
+            raise RuntimeError(
+                f"parte {documento_parte} rejeitada pelo e-SAJ: "
+                + "; ".join(resultado[1])
+            )
+        time.sleep(0.6)  # deixa o Angular terminar de atualizar panel-error
+        card = _card_parte_esaj(driver, documento_parte)
+        erros = _textos_erros_visiveis_esaj(driver, raiz=card) if card else []
+        if _parte_esaj_tem_erros(driver, documento_parte) and not erros:
+            erros = ["Erros de preenchimento"]
+        if erros:
+            detalhe = "; ".join(erros)
+            raise RuntimeError(
+                f"parte {documento_parte} ainda contém validação do e-SAJ: {detalhe}"
+            )
+        log(f"   OK: parte {documento_parte} salva e confirmada no resumo.")
+    else:
+        def _dados_processo_recolhidos(d):
+            for elemento in d.find_elements(By.ID, "selectLocalidade"):
+                classes = (elemento.get_attribute("class") or "").split()
+                try:
+                    container_localidade = (
+                        elemento
+                        if "ui-select-container" in classes
+                        else elemento.find_element(
+                            By.XPATH,
+                            "ancestor::div[contains(@class,'ui-select-container')][1]",
+                        )
+                    )
+                except Exception:
+                    continue
+                if container_localidade.is_displayed():
+                    return False
+            return True
+
+        WebDriverWait(driver, timeout).until(
+            _dados_processo_recolhidos
+        )
+        log("   OK: Dados para o Processo salvos e painel recolhido.")
+    return True
 
 
 def preencher_dados_processo_esaj(driver, dados, log=print):
@@ -898,54 +1576,64 @@ def preencher_dados_processo_esaj(driver, dados, log=print):
     docstring de la) - essa funcao NUNCA confia em nada pre-preenchido,
     sempre define os 4 campos explicitamente.
 
-    PENDENCIA CONHECIDA, NAO RESOLVIDA (confirmado ao vivo em 2026-08-02,
-    testado em 2 Foros diferentes - Foro Central Civel E Foro Regional II
-    - Santo Amaro): o campo 'Competencia' NUNCA tem uma opcao generica de
-    'Civel comum' pras nossas acoes - so unidades ESPECIALIZADAS (Familia
-    e Sucessoes, Infancia e Juventude, Criminal, Juizados Criminais,
-    Corregedoria etc.), mesmo a acao sendo Procedimento Comum Civel
-    "normal". Classe/Assunto continuam preenchiveis normalmente com os
-    valores certos (CLASSE_ESAJ_PADRAO/ASSUNTO_ESAJ_PADRAO) TALVEZ
-    independente de qual Competencia foi escolhida (a IA sugeriu 'Familia
-    e Sucessoes' e ainda assim deixou escolher Classe='Procedimento Comum
-    Civel' livremente) - mas NENHUMA das opcoes disponiveis e
-    semanticamente correta pro nosso caso, e nao ha uma que "nao se
-    aplica"/deixar em branco (o campo bloqueia Classe/Assunto ate ser
-    preenchido). Por isso 'competencia_esaj' PRECISA vir de fora (ver
-    parametro abaixo) - essa funcao NUNCA adivinha qual Competencia usar
-    sozinha. Revisar com um advogado/suporte do e-SAJ qual e a Competencia
-    certa antes de confiar nisso em producao.
+    O motor e unico para todos os tribunais e-SAJ. Textos de negocio podem
+    vir em 'dados' quando houver uma decisao juridica especifica; na falta,
+    usa os padroes da acao de ludopatia e procura as opcoes no DOM atual.
     """
-    botao_informar = driver.find_elements(By.CSS_SELECTOR, "button.botao-editar-dados-basicos")
-    if botao_informar:
-        botao_informar[0].click()
-        time.sleep(1)
+    _abrir_secao_dados_processo_esaj(driver, log=log)
 
-    foro = determinar_foro_esaj_sp(driver, dados.get("cep_autor"), dados.get("valor_causa"), log=log)
+    foro = _determinar_foro_esaj(driver, dados, log=log)
     if not foro:
-        raise RuntimeError("PAROU: nao consegui determinar o Foro (ver determinar_foro_esaj_sp) - preencher Dados do Processo manualmente.")
+        raise RuntimeError(
+            "PAROU: nao consegui determinar o Foro/cidade da minuta - "
+            "preencher Dados do Processo manualmente."
+        )
     if not _selecionar_ui_select_esaj(driver, "selectLocalidade", foro, log=log):
         raise RuntimeError(f"PAROU: nao consegui selecionar o Foro '{foro}' no e-SAJ - preencher manualmente.")
 
-    competencia_esaj = dados.get("competencia_esaj")
-    if not competencia_esaj:
-        raise RuntimeError(
-            "PAROU: 'Competencia' do e-SAJ nao tem opcao generica de Civel comum (ver PENDENCIA CONHECIDA no "
-            "docstring de preencher_dados_processo_esaj) - dados['competencia_esaj'] precisa vir preenchido "
-            "por quem chama (decisao humana), essa funcao nunca adivinha. Preencher Dados do Processo manualmente."
-        )
+    competencia_esaj = dados.get("competencia_esaj") or COMPETENCIA_ESAJ_PADRAO
     if not _selecionar_ui_select_esaj(driver, "selectCompetencia", competencia_esaj, log=log):
         raise RuntimeError(f"PAROU: nao consegui selecionar a Competencia '{competencia_esaj}' - preencher manualmente.")
 
-    if not _selecionar_ui_select_esaj(driver, "selectClasse", CLASSE_ESAJ_PADRAO, log=log):
-        raise RuntimeError(f"PAROU: nao consegui selecionar a Classe '{CLASSE_ESAJ_PADRAO}' - preencher manualmente.")
+    classe_esaj = dados.get("classe_esaj") or CLASSE_ESAJ_PADRAO
+    if not _selecionar_ui_select_esaj(driver, "selectClasse", classe_esaj, log=log):
+        raise RuntimeError(f"PAROU: nao consegui selecionar a Classe '{classe_esaj}' - preencher manualmente.")
 
-    if not _selecionar_ui_select_esaj(driver, "selectAssuntoPrincipal", ASSUNTO_ESAJ_PADRAO, log=log):
-        raise RuntimeError(f"PAROU: nao consegui selecionar o Assunto '{ASSUNTO_ESAJ_PADRAO}' - preencher manualmente.")
+    assuntos = tuple(
+        candidato
+        for candidato in (
+            *ASSUNTOS_ESAJ_LUDOPATIA,
+            # Campo customizado continua aceito, mas nunca passa na frente
+            # das tentativas universais de Jogo -> Dano material.
+            dados.get("assunto_esaj"),
+        )
+        if candidato
+    )
+    assunto_esaj = _selecionar_primeiro_tipo_disponivel_esaj(
+        driver, "selectAssuntoPrincipal", assuntos, log=log
+    )
+    if not assunto_esaj:
+        raise RuntimeError(
+            f"PAROU: nao consegui selecionar nenhum Assunto padrao {assuntos} - preencher manualmente."
+        )
+    log(
+        f"   OK: Assunto principal do e-SAJ confirmado antes de continuar: "
+        f"'{assunto_esaj}'."
+    )
 
     _preencher_valor_acao_esaj(driver, dados.get("valor_causa"), log=log)
 
+    confirmar_distribuicao_e_justica_gratuita_esaj(driver, log=log)
+    _salvar_painel_aberto_esaj(driver, log=log)
+
     log("   OK: Foro/Competencia/Classe/Assunto/Valor da acao preenchidos.")
+
+
+def garantir_distribuicao_custas_esaj(driver, log=print):
+    """Reabre apenas Dados do Processo, garante radios e salva sem resetar combos."""
+    _abrir_secao_dados_processo_esaj(driver, log=log)
+    confirmar_distribuicao_e_justica_gratuita_esaj(driver, log=log)
+    _salvar_painel_aberto_esaj(driver, log=log)
 
 
 def _preencher_valor_acao_esaj(driver, valor_causa_str, log=print):
@@ -975,29 +1663,554 @@ def _preencher_valor_acao_esaj(driver, valor_causa_str, log=print):
 
 
 # ---------------------------------------------------------------------
-# Partes (Polo Ativo/Passivo) - e-SAJ TJSP
+# Partes (Polo Ativo/Passivo) - motor e-SAJ
 # ---------------------------------------------------------------------
 
-def _clicar_adicionar_parte(driver, id_botao, texto_participacao, log=print, timeout=15):
+def _aguardar_desbloqueio_esaj(driver, log=print, segundos_por_tentativa=20):
+    """Não procura campos/cards enquanto o e-SAJ está Carregando/Assinando."""
+    def _livre(d):
+        return not any(
+            e.is_displayed() for e in d.find_elements(By.ID, "loadFeedback")
+        )
+
+    if _livre(driver):
+        return True
+    for tentativa in range(1, 4):
+        try:
+            WebDriverWait(driver, segundos_por_tentativa).until(_livre)
+            log(f"   OK: bloqueio Carregando/Assinando do e-SAJ terminou na espera {tentativa}/3.")
+            return True
+        except Exception:
+            log(
+                f"   AVISO: e-SAJ ainda está Carregando/Assinando "
+                f"(espera {tentativa}/3); não vou procurar campos atrás do spinner."
+            )
+    raise RuntimeError(
+        "e-SAJ permaneceu Carregando/Assinando após 3 esperas; "
+        "a aba foi mantida e nenhum campo/card foi considerado ausente"
+    )
+
+
+def _parte_esaj_ja_adicionada(driver, documento):
+    """Confirma CPF/CNPJ somente nos cards já gravados dos polos."""
+    alvo = re.sub(r"\D", "", documento or "")
+    if not alvo:
+        return False
+    elementos = driver.find_elements(
+        By.CSS_SELECTOR, ".polo__person__list__item .documento-parte"
+    )
+    elementos.sort(key=lambda e: not e.is_displayed())
+    for elemento in elementos:
+        if alvo == re.sub(r"\D", "", elemento.text or ""):
+            return True
+    return False
+
+
+def _card_parte_esaj(driver, documento):
+    """Localiza o card gravado pelo CPF/CNPJ, sem depender do tribunal."""
+    alvo = re.sub(r"\D", "", documento or "")
+    if not alvo:
+        return None
+    elementos = driver.find_elements(
+        By.CSS_SELECTOR, ".polo__person__list__item .documento-parte"
+    )
+    elementos.sort(key=lambda e: not e.is_displayed())
+    for elemento in elementos:
+        if alvo != re.sub(r"\D", "", elemento.text or ""):
+            continue
+        try:
+            return elemento.find_element(
+                By.XPATH, "ancestor::*[contains(@class,'polo__person__list__item')][1]"
+            )
+        except Exception:
+            return None
+    return None
+
+
+def _textos_erros_visiveis_esaj(driver, raiz=None):
+    """Lê as validações vermelhas renderizadas pelo Angular/e-SAJ."""
+    raiz = raiz or driver
+    candidatos = []
+    for seletor in (
+        ".alert-danger",
+        ".text-danger",
+        ".help-block",
+        ".alerta-mensagem",
+        ".alerta-tipo-danger",
+        "[class*='mensagem-erro']",
+        "[class*='validation-error']",
+    ):
+        candidatos.extend(raiz.find_elements(By.CSS_SELECTOR, seletor))
+    candidatos.extend(
+        raiz.find_elements(
+            By.XPATH,
+            ".//*[contains(normalize-space(.), 'deve ser preenchido') or "
+            "contains(normalize-space(.), 'Erros de preenchimento')]",
+        )
+    )
+    textos = []
+    for elemento in candidatos:
+        try:
+            texto = re.sub(r"\s+", " ", elemento.text or "").strip()
+            if elemento.is_displayed() and texto and len(texto) <= 500:
+                textos.append(texto)
+        except Exception:
+            continue
+    textos = list(dict.fromkeys(textos))
+    # Prefere as mensagens-folha. Ancestrais grandes repetem a tela inteira
+    # e escondiam justamente "O campo ... deve ser preenchido".
+    folhas = [
+        texto for texto in textos
+        if "DEVE SER PREENCHIDO" in verificar_minuta._sem_acento(texto).upper()
+        or "ERROS DE PREENCHIMENTO" in verificar_minuta._sem_acento(texto).upper()
+    ]
+    if folhas:
+        menor_por_conteudo = []
+        for texto in sorted(folhas, key=len):
+            if not any(existente in texto for existente in menor_por_conteudo):
+                menor_por_conteudo.append(texto)
+        return menor_por_conteudo
+    return textos
+
+
+def _parte_esaj_tem_erros(driver, documento):
+    card = _card_parte_esaj(driver, documento)
+    if card is None:
+        return False
+    texto = verificar_minuta._sem_acento(card.text or "").upper()
+    return "ERROS DE PREENCHIMENTO" in texto or "DEVE SER PREENCHIDO" in texto
+
+
+def _abrir_edicao_parte_esaj(driver, documento, log=print, timeout=15):
+    """Abre o lápis de um card inválido ou reutiliza seu formulário aberto."""
+    _aguardar_desbloqueio_esaj(driver, log=log)
+    alvo = re.sub(r"\D", "", documento or "")
+    participacoes = ("Autor", "Requerente") if len(alvo) == 11 else ("Réu", "Requerido")
+    ids_documento = ("campoCpf", "inputCpf") if len(alvo) == 11 else ("inputCnpj", "campoCnpj")
+
+    contexto_aberto = _contexto_formulario_parte_esaj(driver, participacoes)
+    if contexto_aberto is not None:
+        documento_card = contexto_aberto["documento_card"]
+        documento_form = contexto_aberto["documento_form"]
+        if documento_card and documento_card != alvo:
+            raise ErroIntegridadeParteEsaj(
+                f"TRAVA DE INTEGRIDADE: formulário aberto pertence ao card "
+                f"{documento_card}, não à parte solicitada {alvo}; não vou sobrescrever"
+            )
+        if documento_card == alvo or documento_form == alvo:
+            log(
+                f"   OK: formulário da parte {documento} já estava aberto; "
+                "identidade do card conferida antes de retomar."
+            )
+            return True
+
+    for id_campo in ids_documento:
+        for campo in driver.find_elements(By.ID, id_campo):
+            if campo.is_displayed() and alvo == re.sub(
+                r"\D", "", campo.get_attribute("value") or ""
+            ):
+                log(f"   OK: formulário da parte {documento} já estava aberto; retomando a tela atual.")
+                return True
+
+    # Versões novas podem trocar o id, mas mantêm ng-model com cpf/cnpj.
+    for campo in driver.find_elements(
+        By.CSS_SELECTOR, "input[ng-model*='cpf'], input[ng-model*='cnpj']"
+    ):
+        if campo.is_displayed() and alvo == re.sub(
+            r"\D", "", campo.get_attribute("value") or ""
+        ):
+            log(f"   OK: formulário da parte {documento} já estava aberto; retomando a tela atual.")
+            return True
+
+    card = _card_parte_esaj(driver, documento)
+    if card is None:
+        raise RuntimeError(f"card da parte {documento} não encontrado para correção")
+
+    # Os ícones de ação só aparecem depois que o card recebe foco/hover em
+    # algumas versões do tema e-SAJ.
+    try:
+        driver.execute_script(
+            "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();",
+            card,
+        )
+        time.sleep(0.3)
+    except Exception:
+        pass
+
+    candidatos = []
+    for seletor in (
+        "button[aria-label*='Editar']",
+        "a[aria-label*='Editar']",
+        "button[title*='Editar']",
+        "a[title*='Editar']",
+        "[ng-click*='editar']",
+    ):
+        candidatos.extend(card.find_elements(By.CSS_SELECTOR, seletor))
+    candidatos.extend(
+        card.find_elements(
+            By.XPATH,
+            ".//*[contains(@class,'pencil') or contains(@class,'edit') or contains(@class,'editar')]"
+            "/ancestor::*[self::button or self::a][1]",
+        )
+    )
+    # O e-SAJ esconde visualmente o lápis até hover. is_displayed() retorna
+    # False nesse estado, embora o botão exista e seu ng-click esteja ativo.
+    botao = next((e for e in candidatos if e.is_displayed()), None)
+    botao = botao or next((e for e in candidatos if e.is_enabled()), None)
+    botao = botao or (candidatos[0] if candidatos else None)
+    if botao is None:
+        raise RuntimeError(f"lápis/Editar da parte {documento} não encontrado")
+    driver.execute_script("arguments[0].click();", botao)
+    WebDriverWait(driver, timeout).until(
+        lambda d: _formulario_parte_esaj_aberto(d, participacoes)
+        or any(
+            e.is_displayed()
+            for id_campo in ids_documento
+            for e in d.find_elements(By.ID, id_campo)
+        )
+    )
+    log(f"   OK: parte {documento} reaberta para corrigir validações.")
+    return True
+
+
+def _formulario_parte_esaj_aberto(driver, participacoes):
+    alvos = {
+        verificar_minuta._sem_acento(texto).strip().upper()
+        for texto in participacoes
+    }
+    for seletor in driver.find_elements(By.CSS_SELECTOR, "select[id^='selectTipoParte_']"):
+        if not seletor.is_displayed():
+            continue
+        opcoes = {
+            verificar_minuta._sem_acento(opcao.text).strip().upper()
+            for opcao in Select(seletor).options
+        }
+        if alvos & opcoes:
+            return seletor
+    return None
+
+
+class ErroIntegridadeParteEsaj(RuntimeError):
+    """Impede que os dados de uma parte sejam escritos no card de outra."""
+
+
+def _contexto_formulario_parte_esaj(driver, participacoes):
+    """Retorna seletor/card/documentos do único formulário de parte aberto."""
+    if isinstance(participacoes, str):
+        participacoes = (participacoes,)
+    seletor = _formulario_parte_esaj_aberto(driver, tuple(participacoes))
+    if seletor is None:
+        return None
+    try:
+        card = seletor.find_element(
+            By.XPATH,
+            "ancestor::*[contains(@class,'polo__person__list__item')][1]",
+        )
+    except Exception:
+        card = None
+
+    documento_card = ""
+    if card is not None:
+        for elemento in card.find_elements(By.CSS_SELECTOR, ".documento-parte"):
+            digitos = re.sub(r"\D", "", elemento.text or "")
+            if digitos:
+                documento_card = digitos
+                break
+
+    campo_documento = None
+    for id_campo in ("campoCpf", "inputCpf", "inputCnpj", "campoCnpj"):
+        campos = [
+            e for e in driver.find_elements(By.ID, id_campo)
+            if e.is_displayed()
+        ]
+        if campos:
+            campo_documento = campos[-1]
+            break
+    documento_form = re.sub(
+        r"\D", "", campo_documento.get_attribute("value") or ""
+    ) if campo_documento is not None else ""
+    return {
+        "seletor": seletor,
+        "card": card,
+        "documento_card": documento_card,
+        "campo_documento": campo_documento,
+        "documento_form": documento_form,
+    }
+
+
+def _cancelar_formulario_parte_estranho_esaj(
+    driver, documento_esperado, participacoes, log=print, timeout=15
+):
+    """Descarta somente edição aberta que comprovadamente pertence a outro card."""
+    contexto = _contexto_formulario_parte_esaj(driver, participacoes)
+    if contexto is None:
+        return False
+    esperado = re.sub(r"\D", "", documento_esperado or "")
+    documento_card = contexto["documento_card"]
+    documento_form = contexto["documento_form"]
+    pertence_ao_esperado = (
+        documento_card == esperado
+        or (not documento_card and documento_form in ("", esperado))
+    )
+    if pertence_ao_esperado:
+        return False
+
+    identificacao_aberta = documento_card or documento_form or "sem documento"
+    _log_erro_esaj(
+        log,
+        f"   TRAVA DE INTEGRIDADE: havia formulário da parte {identificacao_aberta} "
+        f"aberto ao iniciar {esperado}. Vou cancelar essa edição; nenhum dado de "
+        "uma empresa será digitado no card de outra.",
+    )
+    raiz = contexto["card"] or driver
+    candidatos = [
+        e for e in raiz.find_elements(
+            By.XPATH,
+            ".//*[self::button or self::a][contains(normalize-space(.),'Cancelar')]",
+        ) if e.is_displayed()
+    ]
+    if not candidatos:
+        raise ErroIntegridadeParteEsaj(
+            f"formulário da parte {identificacao_aberta} está aberto, mas o botão Cancelar não foi encontrado"
+        )
+    driver.execute_script("arguments[0].click();", candidatos[-1])
+    WebDriverWait(driver, timeout).until(
+        lambda d: _contexto_formulario_parte_esaj(d, participacoes) is None
+    )
+    return True
+
+
+def _clicar_adicionar_parte(
+    driver,
+    id_botao,
+    participacoes,
+    log=print,
+    timeout=15,
+    documento_esperado=None,
+):
     """
-    Clica no botao 'Adicionar parte' (dropdown-toggle) do Polo Ativo
-    (id='adicionar-poloativo') ou Passivo (id='adicionar-polopassivo') e
-    escolhe o tipo de participacao no menu que abre (Polo Ativo: 'Herdeiro'/
-    'Requerente'/'Advogado' - usamos sempre 'Requerente'; Polo Passivo: so
-    'Requerido') - confirmado ao vivo em 2026-08-02. O menu e um <ul
-    id='menu-adicionar-{poloativo|polopassivo}'> com <button aria-label=
-    'Adicionar parte {participacao}'> dentro de cada <li>.
+    Abre o formulário de parte pelo conteúdo real do menu. Aceita sinônimos
+    históricos ('Autor'/'Requerente', 'Réu'/'Requerido'), sem testar UF.
+    Se uma retomada já encontrou o formulário correto aberto, reutiliza-o.
     """
+    if isinstance(participacoes, str):
+        participacoes = (participacoes,)
+    participacoes = tuple(participacoes)
+
+    seletor_aberto = _formulario_parte_esaj_aberto(driver, participacoes)
+    if seletor_aberto is not None:
+        if documento_esperado:
+            contexto = _contexto_formulario_parte_esaj(driver, participacoes)
+            esperado = re.sub(r"\D", "", documento_esperado or "")
+            documento_card = contexto["documento_card"]
+            documento_form = contexto["documento_form"]
+            if documento_card and documento_card != esperado:
+                raise ErroIntegridadeParteEsaj(
+                    f"TRAVA DE INTEGRIDADE: tentei abrir {esperado}, mas o formulário "
+                    f"ativo pertence ao card {documento_card}"
+                )
+            if not documento_card and documento_form not in ("", esperado):
+                raise ErroIntegridadeParteEsaj(
+                    f"TRAVA DE INTEGRIDADE: formulário novo contém {documento_form}; "
+                    f"não vou substituí-lo por {esperado}"
+                )
+        log(f"   OK: formulário de parte já aberto para {participacoes}; retomando.")
+        return seletor_aberto
+
     botao = WebDriverWait(driver, timeout).until(EC.element_to_be_clickable((By.ID, id_botao)))
-    botao.click()
+    try:
+        botao.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", botao)
     time.sleep(0.8)
 
-    id_menu = f"menu-{id_botao}"
-    menu = WebDriverWait(driver, timeout).until(EC.presence_of_element_located((By.ID, id_menu)))
-    item = menu.find_element(By.XPATH, f".//button[contains(@aria-label, 'Adicionar parte {texto_participacao}')]")
-    item.click()
-    time.sleep(1)
-    log(f"   OK: '{texto_participacao}' adicionado - formulario de dados aberto.")
+    item = None
+    for participacao in participacoes:
+        candidatos = [
+            elemento
+            for elemento in driver.find_elements(
+                By.CSS_SELECTOR,
+                f"button[aria-label='Adicionar parte {participacao}']",
+            )
+            if elemento.is_displayed()
+        ]
+        if candidatos:
+            item = candidatos[0]
+            break
+    if item is not None:
+        driver.execute_script("arguments[0].click();", item)
+
+    seletor = WebDriverWait(driver, timeout).until(
+        lambda d: _formulario_parte_esaj_aberto(d, participacoes)
+    )
+    log(f"   OK: formulário de parte aberto para {participacoes}.")
+    return seletor
+
+
+def _substituir_campo_esaj(campo, valor, devagar=False):
+    from selenium.webdriver.common.keys import Keys
+
+    campo.click()
+    campo.send_keys(Keys.CONTROL, "a")
+    campo.send_keys(Keys.BACK_SPACE)
+    texto = str(valor or "")
+    if devagar:
+        for caractere in texto:
+            campo.send_keys(caractere)
+            time.sleep(0.04)
+    else:
+        campo.send_keys(texto)
+
+
+def _fechar_modais_informativos_esaj(driver, log=print, timeout=5):
+    """Fecha avisos Angular (ex.: 'CEP não encontrado') antes de retomar."""
+    modais = [
+        modal
+        for modal in driver.find_elements(
+            By.CSS_SELECTOR, "div[uib-modal-window].in, .modal.in"
+        )
+        if modal.is_displayed()
+    ]
+    if not modais:
+        return False
+    textos = [re.sub(r"\s+", " ", modal.text or "").strip() for modal in modais]
+    from selenium.webdriver.common.keys import Keys
+    for _tentativa in range(3):
+        atuais = [
+            modal for modal in driver.find_elements(
+                By.CSS_SELECTOR, "div[uib-modal-window].in, .modal.in"
+            ) if modal.is_displayed()
+        ]
+        if not atuais:
+            break
+        for modal in reversed(atuais):
+            botoes = [
+                e for e in modal.find_elements(
+                    By.CSS_SELECTOR,
+                    "button.close, button[aria-label='Close'], button[aria-label='Fechar'], .modal-footer button",
+                ) if e.is_displayed()
+            ]
+            if botoes:
+                driver.execute_script("arguments[0].click();", botoes[-1])
+        try:
+            driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+        except Exception:
+            pass
+        # Fecha pelo serviço Angular, mantendo o estado interno consistente.
+        # Remover apenas o HTML deixava $uibModalStack ativo e o backdrop
+        # voltava, interceptando Logradouro/Número na tentativa seguinte.
+        try:
+            driver.execute_script(
+                """
+                if (window.angular) {
+                  const injector = angular.element(document.body).injector();
+                  if (injector) injector.get('$uibModalStack').dismissAll('vitorbot');
+                }
+                """
+            )
+        except Exception:
+            pass
+        try:
+            WebDriverWait(driver, max(1, timeout / 3)).until(
+                lambda d: not any(
+                    e.is_displayed() for e in d.find_elements(
+                        By.CSS_SELECTOR, "div[uib-modal-window].in, .modal.in"
+                    )
+                )
+            )
+            break
+        except Exception:
+            continue
+    if any(
+        e.is_displayed() for e in driver.find_elements(
+            By.CSS_SELECTOR, "div[uib-modal-window].in, .modal.in"
+        )
+    ):
+        raise RuntimeError("modal informativo do e-SAJ permaneceu aberto após 3 tentativas")
+    log(f"   AVISO e-SAJ fechado para continuar: {textos}")
+    return True
+
+
+def _selecionar_cidade_parte_esaj(driver, cidade, uf=None, timeout=15):
+    container = WebDriverWait(driver, timeout).until(
+        lambda d: next(
+            (
+                e for e in d.find_elements(
+                    By.CSS_SELECTOR, ".ui-select-container[name='cidade']"
+                ) if e.is_displayed()
+            ),
+            False,
+        )
+    )
+    atual = verificar_minuta._sem_acento(container.text or "").strip().upper()
+    alvo = verificar_minuta._sem_acento(cidade).strip().upper()
+    if atual == alvo:
+        return True
+    try:
+        container.find_element(By.CSS_SELECTOR, ".ui-select-match").click()
+    except Exception:
+        driver.execute_script(
+            "arguments[0].click();",
+            container.find_element(By.CSS_SELECTOR, ".ui-select-match"),
+        )
+    campo = WebDriverWait(container, timeout).until(
+        lambda raiz: next(
+            (e for e in raiz.find_elements(By.CSS_SELECTOR, "input[type=search]") if e.is_displayed()),
+            False,
+        )
+    )
+    try:
+        campo.clear()
+        campo.send_keys(cidade)
+    except Exception:
+        driver.execute_script(
+            """
+            const e=arguments[0], v=arguments[1]; e.focus();
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,v);
+            e.dispatchEvent(new Event('input',{bubbles:true}));
+            """,
+            campo,
+            cidade,
+        )
+    opcoes = WebDriverWait(container, timeout).until(
+        lambda raiz: [
+            e for e in raiz.find_elements(By.CSS_SELECTOR, ".ui-select-choices-row")
+            if e.is_displayed()
+        ] or False
+    )
+    if uf:
+        prefixo_uf = f"({verificar_minuta._sem_acento(uf).strip().upper()}) -"
+        opcoes_uf = [
+            e for e in opcoes
+            if verificar_minuta._sem_acento(e.text).strip().upper().startswith(prefixo_uf)
+        ]
+        if opcoes_uf:
+            opcoes = opcoes_uf
+        elif any(
+            re.match(r"^\([A-Z]{2}\)\s*-", verificar_minuta._sem_acento(e.text).strip().upper())
+            for e in opcoes
+        ):
+            raise RuntimeError(
+                f"lista de Cidade ainda pertence a outra UF; esperado {uf}, "
+                f"opções vistas: {[e.text for e in opcoes]}"
+            )
+    exata = next(
+        (e for e in opcoes if verificar_minuta._sem_acento(e.text).strip().upper() == alvo),
+        None,
+    )
+    compostas = [
+        e for e in opcoes
+        if verificar_minuta._sem_acento(e.text).strip().upper().endswith(f" - {alvo}")
+    ]
+    escolhida = exata or (compostas[0] if len(compostas) == 1 else None)
+    escolhida = escolhida or (opcoes[0] if len(opcoes) == 1 else None)
+    if escolhida is None:
+        raise RuntimeError(
+            f"cidade '{cidade}' não bateu exatamente nem de forma única; "
+            f"opções vistas: {[e.text for e in opcoes]}"
+        )
+    driver.execute_script("arguments[0].click();", escolhida)
+    return True
 
 
 def _preencher_endereco_parte_esaj(driver, dados_endereco, log=print, log_prefixo=""):
@@ -1019,26 +2232,328 @@ def _preencher_endereco_parte_esaj(driver, dados_endereco, log=print, log_prefix
 
     from selenium.webdriver.common.keys import Keys
 
-    campo_cep = WebDriverWait(driver, 15).until(EC.presence_of_element_located((By.ID, "cep")))
-    campo_cep.click()
-    campo_cep.send_keys(re.sub(r"\D", "", cep))
-    campo_cep.send_keys(Keys.TAB)
-    time.sleep(2)
+    def _resultado_cep(d):
+        if (d.find_element(By.ID, "logradouro").get_attribute("value") or "").strip():
+            return "endereco"
+        if any(
+            modal.is_displayed()
+            for modal in d.find_elements(
+                By.CSS_SELECTOR, "div[uib-modal-window].in, .modal.in"
+            )
+        ):
+            return "modal"
+        texto = verificar_minuta._sem_acento(
+            d.find_element(By.TAG_NAME, "body").text or ""
+        ).upper()
+        if "CEP NAO ENCONTRADO" in texto:
+            return "nao_encontrado"
+        return False
 
-    numero = (dados_endereco or {}).get("numero_endereco")
-    if numero:
+    def _consultar_cep(cep_tentativa):
+        campo = WebDriverWait(driver, 15).until(
+            EC.visibility_of_element_located((By.ID, "cep"))
+        )
+        _substituir_campo_esaj(
+            campo, re.sub(r"\D", "", cep_tentativa), devagar=True
+        )
+        campo.send_keys(Keys.TAB)
         try:
-            campo_num = driver.find_element(By.ID, "inputNumeroLogradouro")
-            campo_num.send_keys(str(numero))
-        except Exception as e:
-            log(f"   AVISO: nao consegui preencher o Numero pra {log_prefixo}: {_mensagem_curta_generica(e)}")
+            return WebDriverWait(driver, 8).until(_resultado_cep)
+        except Exception:
+            return None
 
-    log(f"   OK: endereco de {log_prefixo} preenchido a partir do CEP {cep}.")
+    cep_usado = cep
+    resultado_cep = _consultar_cep(cep_usado)
+    if resultado_cep != "endereco":
+        _fechar_modais_informativos_esaj(driver, log=log)
+        cep_000 = extrair_endereco.cep_com_final_000(cep)
+        if cep_000:
+            log(
+                f"   AVISO: CEP {cep} não foi encontrado pelo e-SAJ; "
+                f"tentando o CEP-base {cep_000}."
+            )
+            cep_usado = cep_000
+            resultado_cep = _consultar_cep(cep_usado)
+        if resultado_cep != "endereco":
+            if cep_000:
+                detalhe_cep = f"nem o CEP original {cep} nem o CEP-base {cep_usado}"
+            else:
+                detalhe_cep = f"o CEP {cep} (que já termina em 000)"
+            log(
+                f"   AVISO: {detalhe_cep} não completou o endereço; "
+                "aplicando dados extraídos da minuta."
+            )
+
+    _fechar_modais_informativos_esaj(driver, log=log)
+
+    numero = (dados_endereco or {}).get("numero_endereco") or "S/N"
+    _fechar_modais_informativos_esaj(driver, log=log)
+    _substituir_campo_esaj(
+        driver.find_element(By.ID, "inputNumeroLogradouro"), numero
+    )
+
+    uf = (dados_endereco or {}).get("uf")
+    estado = driver.find_element(By.ID, "selectEstadoPessoa")
+    if uf:
+        seletor_estado = Select(estado)
+        atual_uf = (
+            seletor_estado.first_selected_option.text.strip()
+            if seletor_estado.options else ""
+        )
+        if atual_uf != uf:
+            seletor_estado.select_by_visible_text(uf)
+            driver.execute_script(
+                "arguments[0].dispatchEvent(new Event('change',{bubbles:true}));",
+                estado,
+            )
+            WebDriverWait(driver, 8).until(
+                lambda _d: Select(estado).first_selected_option.text.strip() == uf
+            )
+            time.sleep(2.0)
+
+    cidade = (dados_endereco or {}).get("cidade")
+    if cidade:
+        containers = [
+            e for e in driver.find_elements(
+                By.CSS_SELECTOR, ".ui-select-container[name='cidade']"
+            ) if e.is_displayed()
+        ]
+        atual = verificar_minuta._sem_acento(containers[0].text if containers else "").strip().upper()
+        if atual != verificar_minuta._sem_acento(cidade).strip().upper():
+            _selecionar_cidade_parte_esaj(driver, cidade, uf=uf)
+
+    # Preenchido só AGORA (depois de Estado/Cidade definidos), de proposito -
+    # BUG REAL confirmado ao vivo em 2026-08-05 (e-SAJ/TJAL, réus PROBET
+    # TECNOLOGIA e HKP PAY PAGAMENTOS, cliente Rogério Francisco Barbosa de
+    # Lins): preencher Logradouro ANTES de trocar o <select> de Estado (que
+    # dispara 'change', ver acima) fazia o Angular do e-SAJ resetar o campo
+    # Logradouro pra vazio - Bairro/Número/Cidade/Estado sobreviviam
+    # (não são resetados pela troca de Estado), só Logradouro sumia,
+    # travando "O campo Logradouro deve ser preenchido" no card. Reaplicar
+    # aqui, depois de qualquer reset assíncrono do Angular, resolve.
+    for id_campo, chave in (
+        ("logradouro", "logradouro"),
+        ("inputBairro", "bairro"),
+        ("inputComplemento", "complemento"),
+    ):
+        valor = (dados_endereco or {}).get(chave)
+        if valor:
+            _fechar_modais_informativos_esaj(driver, log=log)
+            _substituir_campo_esaj(driver.find_element(By.ID, id_campo), valor)
+
+    # Quando a consulta do próprio e-SAJ responde "CEP não encontrado", o
+    # Angular apaga o campo CEP depois de abrir o aviso. Os demais dados
+    # manuais ficavam preenchidos, mas o card era salvo com a validação
+    # "O campo CEP deve ser preenchido". Recoloca o CEP por último, sem novo
+    # TAB, para preservar no ngModel o valor que consta expressamente na
+    # minuta. A validação pós-save confirmará se o portal realmente aceitou.
+    if resultado_cep != "endereco":
+        campo_cep = driver.find_element(By.ID, "cep")
+        if re.sub(r"\D", "", campo_cep.get_attribute("value") or "") != re.sub(
+            r"\D", "", cep_usado
+        ):
+            _substituir_campo_esaj(
+                campo_cep, re.sub(r"\D", "", cep_usado), devagar=True
+            )
+
+    log(f"   OK: endereco de {log_prefixo} preenchido a partir do CEP {cep_usado}.")
 
 
 def _mensagem_curta_generica(excecao):
     """Mesma logica de eproc_peticionar._mensagem_curta, duplicada aqui pra nao importar o modulo inteiro so por isso."""
     return str(excecao).split("Stacktrace:")[0].strip()
+
+
+def _log_erro_esaj(log, mensagem):
+    """Pinta pendência real de vermelho no Memo, mantendo compatibilidade com print."""
+    try:
+        log(mensagem, "ERROR")
+    except TypeError:
+        log(mensagem)
+
+
+def _selecionar_genero_autor_esaj(driver, sexo, log=print):
+    """Seleciona Masc./Fem. somente pela concordância expressa da minuta."""
+    if sexo not in {"M", "F"}:
+        return False
+    textos = {"M": {"MASC.", "MASC", "MASCULINO"}, "F": {"FEM.", "FEM", "FEMININO"}}
+    for label in driver.find_elements(By.TAG_NAME, "label"):
+        try:
+            texto = verificar_minuta._sem_acento(label.text or "").strip().upper()
+            if label.is_displayed() and texto in textos[sexo]:
+                driver.execute_script("arguments[0].click();", label)
+                log(f"   OK: Gênero do autor = '{label.text.strip()}' conforme 'brasileiro/brasileira' da minuta.")
+                return True
+        except Exception:
+            continue
+    raise RuntimeError("campo obrigatório Gênero (Masc./Fem.) não encontrado no formulário do autor")
+
+
+_ESTADOS_CIVIS_NEUTROS = {
+    "NAO DECLARADO", "NAO DECLARADA", "NAO INFORMADO", "NAO INFORMADA",
+    "NAO ESPECIFICADO", "NAO ESPECIFICADA", "NAO IDENTIFICADO",
+    "NAO IDENTIFICADA", "NAO CONSTA", "SEM INFORMACAO", "IGNORADO",
+    "IGNORADA", "DESCONHECIDO", "DESCONHECIDA", "NAO DEFINIDO",
+    "NAO DEFINIDA", "INDEFINIDO", "INDEFINIDA", "NAO CADASTRADO",
+    "NAO CADASTRADA", "SEM DECLARACAO", "SEM DADOS", "N I",
+}
+
+
+def _eh_estado_civil_neutro(texto):
+    normalizado = verificar_minuta._sem_acento(texto or "").strip().upper()
+    normalizado = re.sub(r"[\s:;,./()\[\]{}_-]+", " ", normalizado).strip()
+    return normalizado in _ESTADOS_CIVIS_NEUTROS
+
+
+def _selecionar_nao_declarado_esaj(
+    driver, id_campo="selectEstadoCivil", rotulo="Estado civil", log=print
+):
+    """Seleciona qualquer opção neutra de Estado civil sem inventar valor."""
+    elementos = driver.find_elements(By.ID, id_campo)
+    elementos.sort(key=lambda e: not e.is_displayed())
+
+    # select nativo, quando a versão do portal não usa o ui-select Angular.
+    for elemento in elementos:
+        try:
+            if elemento.tag_name.lower() != "select":
+                continue
+            for opcao in Select(elemento).options:
+                if _eh_estado_civil_neutro(opcao.text):
+                    Select(elemento).select_by_value(opcao.get_attribute("value"))
+                    log(f"   OK: {rotulo} = '{opcao.text.strip()}' (dado ausente na minuta).")
+                    return True
+        except Exception:
+            continue
+
+    # Mesmo componente ui-select usado nos demais campos da interface e-SAJ.
+    # Estado civil costuma desabilitar a pesquisa: abre a lista inteira e
+    # examina diretamente as opções, sem clear()/send_keys no input oculto.
+    if elementos:
+        try:
+            elemento = elementos[0]
+            classes = (elemento.get_attribute("class") or "").split()
+            container = elemento if "ui-select-container" in classes else elemento.find_element(
+                By.XPATH, "ancestor::div[contains(@class,'ui-select-container')][1]"
+            )
+            match = container.find_element(By.CSS_SELECTOR, ".ui-select-match")
+            driver.execute_script("arguments[0].click();", match)
+            WebDriverWait(driver, 4).until(
+                lambda _d: container.find_elements(By.CSS_SELECTOR, ".ui-select-choices-row")
+                or False
+            )
+            opcoes = container.find_elements(By.CSS_SELECTOR, ".ui-select-choices-row")
+            escolhida = next((e for e in opcoes if _eh_estado_civil_neutro(e.text)), None)
+            if escolhida is not None:
+                texto_escolhido = escolhida.text.strip()
+                driver.execute_script(
+                    "arguments[0].scrollIntoView({block:'nearest'}); arguments[0].click();",
+                    escolhida,
+                )
+                log(f"   OK: {rotulo} = '{texto_escolhido}' (dado ausente na minuta).")
+                return True
+        except Exception:
+            pass
+        try:
+            from selenium.webdriver.common.keys import Keys
+            driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+        except Exception:
+            pass
+
+    # Fallback para versões que renderizam Estado civil como grupo de rádio.
+    escopos = []
+    for elemento in elementos:
+        try:
+            escopos.append(
+                elemento.find_element(
+                    By.XPATH,
+                    "ancestor::div[contains(@class,'form-group') or "
+                    "contains(@class,'campo') or contains(@class,'row')][1]",
+                )
+            )
+        except Exception:
+            continue
+    if not escopos:
+        for label_campo in driver.find_elements(
+            By.XPATH,
+            "//label[contains(translate(normalize-space(.), "
+            "'ESTADOCIVL', 'estadocivl'), 'estado civil')]",
+        ):
+            try:
+                escopos.append(
+                    label_campo.find_element(
+                        By.XPATH,
+                        "ancestor::div[contains(@class,'form-group') or "
+                        "contains(@class,'campo') or contains(@class,'row')][1]",
+                    )
+                )
+            except Exception:
+                continue
+
+    for escopo in escopos:
+        for label in escopo.find_elements(By.TAG_NAME, "label"):
+            try:
+                if label.is_displayed() and _eh_estado_civil_neutro(label.text):
+                    driver.execute_script("arguments[0].click();", label)
+                    log(f"   OK: {rotulo} = '{label.text.strip()}' no rádio (dado ausente na minuta).")
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _preencher_qualificacao_autor_esaj(driver, dados, log=print):
+    """Preenche os combos obrigatórios e devolve dados realmente ausentes."""
+    pendencias = []
+    estado_civil = dados.get("estado_civil_autor")
+    if estado_civil:
+        if not _selecionar_ui_select_esaj(
+            driver, "selectEstadoCivil", estado_civil, log=log, timeout=8
+        ):
+            raise RuntimeError(
+                f"a minuta contém Estado civil='{estado_civil}', mas a opção não foi aplicada no e-SAJ"
+            )
+    elif not _selecionar_nao_declarado_esaj(driver, log=log):
+        # Regra operacional do escritório: se a minuta não informa e o
+        # portal não oferece nenhuma opção neutra, usar Solteiro para não
+        # deixar o cadastro obrigatório bloqueado.
+        if _selecionar_ui_select_esaj(
+            driver, "selectEstadoCivil", "Solteiro", log=log, timeout=8
+        ):
+            log(
+                "   AVISO: minuta sem Estado civil e portal sem opção neutra; "
+                "selecionado 'Solteiro' conforme regra de fallback do escritório."
+            )
+        else:
+            pendencias.append("Estado civil")
+
+    campos = (
+        ("selectNacionalidade", "Nacionalidade", dados.get("nacionalidade_autor")),
+        ("selectProfissao", "Profissão", dados.get("profissao_autor")),
+    )
+    for id_campo, rotulo, valor in campos:
+        if not valor:
+            pendencias.append(rotulo)
+            continue
+        if not _selecionar_ui_select_esaj(
+            driver, id_campo, valor, log=log, timeout=8
+        ):
+            raise RuntimeError(
+                f"a minuta contém {rotulo}='{valor}', mas a opção não foi aplicada no e-SAJ"
+            )
+
+    sexo = dados.get("sexo_autor")
+    if sexo:
+        _selecionar_genero_autor_esaj(driver, sexo, log=log)
+    else:
+        pendencias.append("Gênero")
+
+    if pendencias:
+        _log_erro_esaj(
+            log,
+            "   PENDÊNCIA REAL NA MINUTA: campo(s) obrigatório(s) do Polo Ativo sem dado "
+            f"expresso: {', '.join(pendencias)}. O cliente continuará VERMELHO e não será protocolado.",
+        )
+    return pendencias
 
 
 def adicionar_autor_esaj(driver, dados, log=print):
@@ -1064,42 +2579,210 @@ def adicionar_autor_esaj(driver, dados, log=print):
     possui RG' sozinha - seria falso, a pessoa tem RG na vida real, so a
     minuta que as vezes nao cita).
 
-    NAO preenche Genero (Masc./Fem./Idoso) - sem dado confiavel na minuta
-    pra decidir sozinho (nome proprio nao e garantia de genero) - fica
-    pro advogado completar manualmente antes de protocolar (ver AVISO no
-    log).
+    Estado civil, Nacionalidade e Profissao são lidos da qualificação da
+    minuta. Gênero só usa a concordância textual "brasileiro/brasileira",
+    nunca o nome próprio. Dado obrigatório realmente ausente permanece
+    vermelho e bloqueia o protocolo, com aviso vermelho no Memo.
     """
-    _clicar_adicionar_parte(driver, "adicionar-poloativo", "Requerente", log=log)
+    _aguardar_desbloqueio_esaj(driver, log=log)
+    cpf = dados["cpf_autor"]
+    _cancelar_formulario_parte_estranho_esaj(
+        driver, cpf, ("Autor", "Requerente"), log=log
+    )
+    if _parte_esaj_ja_adicionada(driver, cpf) and not _parte_esaj_tem_erros(driver, cpf):
+        log(f"   OK: autor CPF {cpf} já consta no Polo Ativo; não vou duplicar.")
+        return True
+    if _parte_esaj_tem_erros(driver, cpf):
+        log(f"   AVISO: autor CPF {cpf} existe, mas tem erros; vou reabrir e corrigir.")
+        _abrir_edicao_parte_esaj(driver, cpf, log=log)
 
-    from selenium.webdriver.common.keys import Keys
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            _fechar_modais_informativos_esaj(driver, log=log)
+            _clicar_adicionar_parte(
+                driver,
+                "adicionar-poloativo",
+                ("Autor", "Requerente"),
+                log=log,
+                documento_esperado=cpf,
+            )
 
-    campo_cpf = WebDriverWait(driver, 15).until(EC.presence_of_element_located((By.ID, "campoCpf")))
-    campo_cpf.click()
-    campo_cpf.send_keys(re.sub(r"\D", "", dados["cpf_autor"]))
-    campo_cpf.send_keys(Keys.TAB)
-    time.sleep(2)
-    log(f"   OK: CPF do autor preenchido - integracao automatica preencheu Nome/Estado civil/Nacionalidade/Profissao.")
+            from selenium.webdriver.common.keys import Keys
 
-    if not dados.get("rg_numero_autor"):
-        raise RuntimeError(
-            "PAROU: minuta nao trouxe RG do autor (dados['rg_numero_autor']) e o e-SAJ exige esse campo pra "
-            "Pessoa Fisica - preencher RG/Orgao emissor manualmente antes de continuar."
-        )
-    driver.find_element(By.ID, "campoRg").send_keys(dados["rg_numero_autor"])
-    if dados.get("rg_orgao_autor"):
-        driver.find_element(By.ID, "campoOrgaoEmissor").send_keys(dados["rg_orgao_autor"])
-    else:
-        log("   AVISO: minuta trouxe numero do RG mas nao o orgao emissor - 'Órgão emissor' fica sem preencher.")
-    log(f"   OK: RG do autor = '{dados['rg_numero_autor']}' {dados.get('rg_orgao_autor') or ''}.")
+            campo_cpf = WebDriverWait(driver, 15).until(
+                EC.visibility_of_element_located((By.ID, "campoCpf"))
+            )
+            _substituir_campo_esaj(
+                campo_cpf, re.sub(r"\D", "", cpf), devagar=True
+            )
+            campo_cpf.send_keys(Keys.TAB)
 
-    _preencher_endereco_parte_esaj(
-        driver,
-        {"cep": dados.get("cep_autor"), "numero_endereco": dados.get("numero_endereco_autor")},
-        log=log,
-        log_prefixo="Autor",
+            campo_nome = driver.find_element(By.ID, "campoNome")
+            try:
+                WebDriverWait(driver, 12).until(
+                    lambda d: (d.find_element(By.ID, "campoNome").get_attribute("value") or "").strip()
+                )
+            except Exception:
+                nome_autor = dados.get("nome_autor")
+                if not nome_autor and dados.get("pasta_cliente"):
+                    nome_autor = verificar_minuta.nome_cliente_limpo(
+                        os.path.basename(dados["pasta_cliente"].rstrip("/\\"))
+                    )
+                if not nome_autor:
+                    raise RuntimeError("consulta do CPF não preencheu Nome e não há nome extraído")
+                _substituir_campo_esaj(campo_nome, nome_autor)
+
+            if not dados.get("rg_numero_autor") or not dados.get("rg_orgao_autor"):
+                raise RuntimeError("minuta não trouxe RG e Órgão emissor obrigatórios do autor")
+            _substituir_campo_esaj(
+                driver.find_element(By.ID, "campoRg"), dados["rg_numero_autor"]
+            )
+            _substituir_campo_esaj(
+                driver.find_element(By.ID, "campoOrgaoEmissor"),
+                dados["rg_orgao_autor"],
+            )
+
+            pendencias = _preencher_qualificacao_autor_esaj(
+                driver, dados, log=log
+            )
+
+            _preencher_endereco_parte_esaj(
+                driver,
+                {
+                    "cep": dados.get("cep_autor"),
+                    "numero_endereco": dados.get("numero_endereco_autor"),
+                    "logradouro": dados.get("logradouro"),
+                    "bairro": dados.get("bairro"),
+                    "cidade": dados.get("cidade"),
+                    "uf": dados.get("uf"),
+                },
+                log=log,
+                log_prefixo="Autor",
+            )
+            if pendencias:
+                raise RuntimeError(
+                    "campos obrigatórios sem valor aplicável: " + ", ".join(pendencias)
+                )
+            salvo_sem_erros = _salvar_painel_aberto_esaj(
+                driver,
+                log=log,
+                documento_parte=cpf,
+            )
+            return salvo_sem_erros
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"   AVISO: Polo Ativo não confirmou (tentativa {tentativa}/3): "
+                f"{_mensagem_curta_generica(e)}"
+            )
+            time.sleep(1.5 * tentativa)
+    raise RuntimeError(
+        f"Polo Ativo não foi salvo após 3 tentativas: {_mensagem_curta_generica(ultimo_erro)}"
     )
 
-    log("   AVISO: Genero (Masc./Fem./Idoso) do autor NAO e preenchido automaticamente - completar manualmente antes de protocolar.")
+
+def _nome_parte_esaj_normalizado(texto):
+    texto = verificar_minuta._sem_acento(texto or "").upper()
+    return re.sub(r"[^A-Z0-9]+", " ", texto).strip()
+
+
+def _preencher_identidade_reu_esaj(driver, cnpj, razao_social, log=print):
+    """Preenche CNPJ/razão somente após provar a identidade do card aberto."""
+    esperado = re.sub(r"\D", "", cnpj or "")
+    contexto = _contexto_formulario_parte_esaj(driver, ("Réu", "Requerido"))
+    if contexto is None:
+        raise ErroIntegridadeParteEsaj(
+            f"TRAVA DE INTEGRIDADE: não há formulário de Réu aberto para {esperado}"
+        )
+    documento_card = contexto["documento_card"]
+    documento_form = contexto["documento_form"]
+    if documento_card and documento_card != esperado:
+        raise ErroIntegridadeParteEsaj(
+            f"TRAVA DE INTEGRIDADE: card {documento_card} aberto ao preencher {esperado}"
+        )
+    if not documento_card and documento_form not in ("", esperado):
+        raise ErroIntegridadeParteEsaj(
+            f"TRAVA DE INTEGRIDADE: formulário sem card contém {documento_form}; "
+            f"não vou sobrescrever com {esperado}"
+        )
+
+    campo_cnpj = WebDriverWait(driver, 15).until(
+        EC.visibility_of_element_located((By.ID, "inputCnpj"))
+    )
+    if documento_card == esperado and documento_form != esperado:
+        _log_erro_esaj(
+            log,
+            f"   CORREÇÃO DE INTEGRIDADE: card {esperado} continha CNPJ interno "
+            f"{documento_form or 'vazio'}; restaurando o CNPJ do próprio card.",
+        )
+    _substituir_campo_esaj(campo_cnpj, esperado, devagar=True)
+    if re.sub(r"\D", "", campo_cnpj.get_attribute("value") or "") != esperado:
+        raise ErroIntegridadeParteEsaj(
+            f"CNPJ do formulário não confirmou {esperado} após o preenchimento"
+        )
+
+    campo_razao = driver.find_element(By.ID, "inputRazaoSocial")
+    atual_razao = (campo_razao.get_attribute("value") or "").strip()
+    if (
+        documento_card == esperado
+        and atual_razao
+        and _nome_parte_esaj_normalizado(atual_razao)
+        != _nome_parte_esaj_normalizado(razao_social)
+    ):
+        _log_erro_esaj(
+            log,
+            f"   CORREÇÃO DE INTEGRIDADE: card {esperado} tinha razão social "
+            f"'{atual_razao}'; restaurando '{razao_social}'.",
+        )
+    _substituir_campo_esaj(campo_razao, razao_social)
+    if _nome_parte_esaj_normalizado(campo_razao.get_attribute("value")) != (
+        _nome_parte_esaj_normalizado(razao_social)
+    ):
+        raise ErroIntegridadeParteEsaj(
+            f"Razão social do formulário não confirmou '{razao_social}' para {esperado}"
+        )
+
+
+def _validar_identidade_card_reu_esaj(
+    driver, cnpj, razao_social, timeout=15
+):
+    """Só libera o próximo Réu após CNPJ e nome coincidirem no mesmo card."""
+    esperado = re.sub(r"\D", "", cnpj or "")
+    nome_esperado = _nome_parte_esaj_normalizado(razao_social)
+
+    def _identidade_confirmada(d):
+        card = _card_parte_esaj(d, esperado)
+        if card is None:
+            return False
+        documentos = {
+            re.sub(r"\D", "", e.text or "")
+            for e in card.find_elements(By.CSS_SELECTOR, ".documento-parte")
+        }
+        nomes = {
+            _nome_parte_esaj_normalizado(e.text)
+            for e in card.find_elements(By.CSS_SELECTOR, ".parte-nome")
+        }
+        if esperado not in documentos or nome_esperado not in nomes:
+            return False
+        if _parte_esaj_tem_erros(d, esperado):
+            return False
+        return True
+
+    try:
+        WebDriverWait(driver, timeout).until(_identidade_confirmada)
+    except Exception as e:
+        card = _card_parte_esaj(driver, esperado)
+        texto_card = re.sub(r"\s+", " ", card.text or "").strip() if card else "card ausente"
+        raise ErroIntegridadeParteEsaj(
+            f"TRAVA DE INTEGRIDADE: card final de {esperado} não confirmou a razão "
+            f"social '{razao_social}'. Card observado: {texto_card}"
+        ) from e
+    if _formulario_parte_esaj_aberto(driver, ("Réu", "Requerido")) is not None:
+        raise ErroIntegridadeParteEsaj(
+            f"TRAVA DE INTEGRIDADE: formulário de Réu permaneceu aberto após salvar {esperado}"
+        )
+    return True
 
 
 def adicionar_reus_esaj(driver, dados, log=print):
@@ -1119,41 +2802,187 @@ def adicionar_reus_esaj(driver, dados, log=print):
     botao id='adicionar-polopassivo'), AINDA NAO CONFIRMADO ao vivo com 2+
     reus (pode precisar fechar/salvar o bloco anterior antes).
     """
+    _aguardar_desbloqueio_esaj(driver, log=log)
     dados_reus = dados.get("dados_reus", {})
     for cnpj in dados.get("cnpjs_reus", []):
+        controle_execucao.verificar_pausa()
         dr = dados_reus.get(cnpj) or {}
         if not dr.get("razao_social") or not dr.get("cep"):
-            log(f"   AVISO: reu {cnpj} sem razao_social/cep extraido da minuta - pulando, "
-                "incluir manualmente (ver Polo Passivo).")
-            continue
+            raise RuntimeError(
+                f"réu {cnpj} sem razão social/CEP extraído da minuta; não vou protocolar com réu faltando"
+            )
 
-        _clicar_adicionar_parte(driver, "adicionar-polopassivo", "Requerido", log=log)
+        ultimo_erro = None
+        for tentativa in range(1, 4):
+            try:
+                _fechar_modais_informativos_esaj(driver, log=log)
+                _cancelar_formulario_parte_estranho_esaj(
+                    driver, cnpj, ("Réu", "Requerido"), log=log
+                )
+                if _parte_esaj_ja_adicionada(driver, cnpj):
+                    log(
+                        f"   AUDITORIA: reabrindo o card {cnpj} para conferir "
+                        "CNPJ + razão social antes de continuar."
+                    )
+                    _abrir_edicao_parte_esaj(driver, cnpj, log=log)
+                _clicar_adicionar_parte(
+                    driver,
+                    "adicionar-polopassivo",
+                    ("Réu", "Requerido"),
+                    log=log,
+                    documento_esperado=cnpj,
+                )
 
-        labels_pj = [l for l in driver.find_elements(By.TAG_NAME, "label") if l.is_displayed() and l.text.strip() == "Jurídica"]
-        if not labels_pj:
-            log(f"   AVISO: nao achei o radio 'Jurídica' pro reu {cnpj} - pulando.")
-            continue
-        labels_pj[-1].click()
-        time.sleep(0.8)
+                if not any(
+                    e.is_displayed() for e in driver.find_elements(By.ID, "inputCnpj")
+                ):
+                    labels_pj = [
+                        label
+                        for label in driver.find_elements(
+                            By.CSS_SELECTOR, "label[for='p-juridica']"
+                        )
+                        if label.is_displayed()
+                    ]
+                    if not labels_pj:
+                        raise RuntimeError("radio 'Jurídica' não encontrado")
+                    driver.execute_script("arguments[0].click();", labels_pj[-1])
 
-        campo_cnpj = WebDriverWait(driver, 15).until(EC.presence_of_element_located((By.ID, "inputCnpj")))
-        campo_cnpj.click()
-        campo_cnpj.send_keys(re.sub(r"\D", "", cnpj))
+                _preencher_identidade_reu_esaj(
+                    driver, cnpj, dr["razao_social"], log=log
+                )
 
-        campo_razao = driver.find_element(By.ID, "inputRazaoSocial")
-        campo_razao.send_keys(dr["razao_social"])
+                _preencher_endereco_parte_esaj(
+                    driver,
+                    {
+                        "cep": dr.get("cep"),
+                        "numero_endereco": dr.get("numero_endereco"),
+                        "logradouro": dr.get("logradouro"),
+                        "bairro": dr.get("bairro"),
+                        "cidade": dr.get("cidade"),
+                        "uf": dr.get("uf"),
+                    },
+                    log=log,
+                    log_prefixo=f"Réu {cnpj}",
+                )
+                _salvar_painel_aberto_esaj(
+                    driver, log=log, documento_parte=cnpj
+                )
+                _validar_identidade_card_reu_esaj(
+                    driver, cnpj, dr["razao_social"]
+                )
+                log(
+                    f"   OK INTEGRIDADE: card {cnpj} pertence a "
+                    f"'{dr['razao_social']}'. Próximo réu liberado."
+                )
+                break
+            except Exception as e:
+                ultimo_erro = e
+                log(
+                    f"   AVISO: réu {cnpj} não confirmou (tentativa {tentativa}/3): "
+                    f"{_mensagem_curta_generica(e)}"
+                )
+                time.sleep(1.5 * tentativa)
+        else:
+            raise RuntimeError(
+                f"réu {cnpj} não foi salvo após 3 tentativas: "
+                f"{_mensagem_curta_generica(ultimo_erro)}"
+            )
+    return True
 
-        _preencher_endereco_parte_esaj(
-            driver,
-            {"cep": dr.get("cep"), "numero_endereco": dr.get("numero_endereco")},
-            log=log,
-            log_prefixo=f"Reu {cnpj}",
+
+def validar_partes_esaj_sem_erros(driver, dados, log=print):
+    """Barreira final: jamais habilita Protocolo com polo ausente/inválido."""
+    _aguardar_desbloqueio_esaj(driver, log=log)
+    pendencias = []
+    documentos = [("Polo Ativo", dados.get("cpf_autor"))]
+    documentos.extend(("Polo Passivo", cnpj) for cnpj in dados.get("cnpjs_reus", []))
+
+    documentos_observados = [
+        re.sub(r"\D", "", elemento.text or "")
+        for elemento in driver.find_elements(
+            By.CSS_SELECTOR, ".polo__person__list__item .documento-parte"
         )
-        log(f"   OK: reu {cnpj} ({dr['razao_social']}) preenchido.")
+        if re.sub(r"\D", "", elemento.text or "")
+    ]
+    documentos_esperados = {
+        re.sub(r"\D", "", documento or "")
+        for _polo, documento in documentos
+        if documento
+    }
+    extras = sorted(set(documentos_observados) - documentos_esperados)
+    if extras:
+        pendencias.append(
+            "Polo contém CPF/CNPJ que não pertence à minuta: " + ", ".join(extras)
+        )
+
+    for polo, documento in documentos:
+        documento_norm = re.sub(r"\D", "", documento or "")
+        if not documento:
+            pendencias.append(f"{polo}: documento não extraído da minuta")
+        elif documentos_observados.count(documento_norm) != 1:
+            pendencias.append(
+                f"{polo}: documento {documento} aparece "
+                f"{documentos_observados.count(documento_norm)} vezes; esperado exatamente 1"
+            )
+        elif not _parte_esaj_ja_adicionada(driver, documento):
+            pendencias.append(f"{polo}: parte {documento} não foi gravada")
+        elif _parte_esaj_tem_erros(driver, documento):
+            card = _card_parte_esaj(driver, documento)
+            erros = _textos_erros_visiveis_esaj(driver, raiz=card) if card else []
+            detalhe = "; ".join(erros) if erros else "Erros de preenchimento"
+            pendencias.append(f"{polo} {documento}: {detalhe}")
+        elif polo == "Polo Passivo":
+            dr = (dados.get("dados_reus") or {}).get(documento) or {}
+            nome_esperado = _nome_parte_esaj_normalizado(dr.get("razao_social"))
+            card = _card_parte_esaj(driver, documento)
+            nomes_card = {
+                _nome_parte_esaj_normalizado(e.text)
+                for e in card.find_elements(By.CSS_SELECTOR, ".parte-nome")
+            } if card is not None else set()
+            if not nome_esperado or nome_esperado not in nomes_card:
+                pendencias.append(
+                    f"Polo Passivo {documento}: razão social do card não corresponde "
+                    f"à minuta ('{dr.get('razao_social') or 'ausente'}')"
+                )
+
+    formularios_abertos = [
+        e for e in driver.find_elements(
+            By.CSS_SELECTOR, "select[id^='selectTipoParte_']"
+        ) if e.is_displayed()
+    ]
+    if formularios_abertos:
+        pendencias.append(
+            "Há formulário de parte ainda aberto; o próximo Réu não foi liberado com segurança"
+        )
+
+    # Captura também formulário inválido que ficou expandido e ainda não
+    # virou um card estável (caso típico do Estado civil ausente).
+    for erro in _textos_erros_visiveis_esaj(driver):
+        if erro not in " | ".join(pendencias):
+            pendencias.append(erro)
+
+    # Defesa adicional contra atraso do Angular na classe panel-error.
+    # O texto do card é a fonte da verdade e não depende do seletor CSS.
+    corpo_norm = _texto_pagina_esaj_normalizado(driver)
+    if "ERROS DE PREENCHIMENTO" in corpo_norm and not any(
+        "Erros de preenchimento" in item for item in pendencias
+    ):
+        pendencias.append("Há card de parte marcado com Erros de preenchimento")
+
+    if pendencias:
+        mensagem = (
+            "PENDÊNCIAS OBRIGATÓRIAS NO e-SAJ: "
+            + " | ".join(pendencias)
+            + ". Cliente mantido VERMELHO; protocolo bloqueado."
+        )
+        _log_erro_esaj(log, mensagem)
+        raise RuntimeError(mensagem)
+    log("   OK: Polo Ativo e todos os réus estão gravados sem 'Erros de preenchimento'.")
+    return True
 
 
 # ---------------------------------------------------------------------
-# Protocolar (IRREVERSIVEL) - e-SAJ TJSP
+# Protocolar (IRREVERSIVEL) - motor e-SAJ
 # ---------------------------------------------------------------------
 # Confirmado pelo usuario em 2026-08-02 (print de tela, cliente José Carlos
 # Duarte Aureliano): protocolar no e-SAJ e um clique DUPLO - primeiro
@@ -1192,16 +3021,98 @@ def confirmar_distribuicao_e_justica_gratuita_esaj(driver, log=print, timeout=15
     levanta excecao) se nao achar as labels - nem toda tela do fluxo tem
     essa secao.
     """
-    for texto_label in ("Sorteio", "Há pedido de justiça gratuita"):
+    for rotulo, textos_aceitos in (
+        ("Sorteio", ("Sorteio",)),
+        ("Justiça gratuita", ("Justiça gratuita", "Há pedido de justiça gratuita")),
+    ):
+        alvos = {
+            verificar_minuta._sem_acento(texto).strip().upper()
+            for texto in textos_aceitos
+        }
         labels = [
-            l for l in driver.find_elements(By.TAG_NAME, "label")
-            if l.is_displayed() and l.text.strip() == texto_label
+            label for label in driver.find_elements(By.TAG_NAME, "label")
+            if label.is_displayed()
+            and verificar_minuta._sem_acento(label.text).strip().upper() in alvos
         ]
         if not labels:
-            log(f"   AVISO: radio '{texto_label}' (Distribuição/Despesas Processuais) nao encontrado nesta tela.")
-            continue
-        labels[0].click()
-        log(f"   OK: '{texto_label}' selecionado.")
+            raise RuntimeError(
+                f"rádio obrigatório '{rotulo}' não encontrado em Dados para o Processo"
+            )
+        label = labels[0]
+        id_radio = label.get_attribute("for")
+        radio = driver.find_element(By.ID, id_radio) if id_radio else None
+        if radio is None or not radio.is_selected():
+            driver.execute_script("arguments[0].click();", label)
+        if radio is not None:
+            WebDriverWait(driver, timeout).until(lambda _d: radio.is_selected())
+        log(f"   OK: '{rotulo}' selecionado.")
+
+
+MENSAGEM_ERRO_PARTES_ESAJ = (
+    "EXISTEM CAMPOS VAZIOS OU COM ERROS DE PREENCHIMENTO NO CADASTRO DE PARTES"
+)
+
+
+class ErroCadastroPartesEsaj(RuntimeError):
+    """O portal recusou Protocolar porque algum card de parte está inválido."""
+
+
+def _texto_pagina_esaj_normalizado(driver):
+    try:
+        return verificar_minuta._sem_acento(
+            driver.find_element(By.TAG_NAME, "body").text or ""
+        ).upper()
+    except Exception:
+        return ""
+
+
+def _fechar_aviso_erro_partes_esaj(driver, log=print, timeout=15):
+    """Clica na sobreposição de erro para devolver o e-SAJ ao cadastro."""
+    avisos = [
+        e for e in driver.find_elements(
+            By.XPATH,
+            "//*[contains(normalize-space(.), "
+            "'Existem campos vazios ou com erros de preenchimento no cadastro de partes')]",
+        )
+        if e.is_displayed()
+    ]
+    try:
+        from selenium.webdriver.common.action_chains import ActionChains
+        alvo = min(avisos, key=lambda e: len(e.text or "")) if avisos else driver.find_element(By.TAG_NAME, "body")
+        ActionChains(driver).move_to_element(alvo).click().perform()
+    except Exception:
+        driver.execute_script(
+            "const e=document.elementFromPoint(Math.floor(innerWidth/2),Math.floor(innerHeight/3));"
+            "if(e){e.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));}"
+        )
+    try:
+        WebDriverWait(driver, timeout).until(
+            lambda d: MENSAGEM_ERRO_PARTES_ESAJ not in _texto_pagina_esaj_normalizado(d)
+        )
+    except Exception:
+        # Segunda tentativa no fundo da página, como o comportamento manual
+        # confirmado pelo usuário.
+        driver.execute_script(
+            "document.body.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));"
+        )
+    try:
+        WebDriverWait(driver, 30).until(
+            lambda d: not (
+                "ASSINANDO" in _texto_pagina_esaj_normalizado(d)
+                and "ARQUIV" in _texto_pagina_esaj_normalizado(d)
+            )
+        )
+    except Exception:
+        # Depois de uma recusa, algumas versões deixam `preparandoEnvio`
+        # preso e o spinner bloqueia os lápis. Recarregar o rascunho limpa
+        # apenas o estado visual; as partes/documentos já estão salvos.
+        log("   AVISO: spinner de assinatura ficou preso após a recusa; recarregando o rascunho.")
+        driver.refresh()
+        WebDriverWait(driver, 30).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
+        _aguardar_desbloqueio_esaj(driver, log=log)
+    log("   OK: aviso de campos inválidos fechado; retorno ao cadastro de partes.")
 
 
 def clicar_protocolar_esaj(driver, log=print, timeout=15):
@@ -1213,24 +3124,71 @@ def clicar_protocolar_esaj(driver, log=print, timeout=15):
     especifico) - se o e-SAJ tiver mais de um botao com 'Protocolar' no
     texto na mesma tela, pega o primeiro clicavel.
     """
-    botao = WebDriverWait(driver, timeout).until(
-        EC.element_to_be_clickable((By.XPATH, "//button[contains(., 'Protocolar')]"))
-    )
+    def _link_habilitado(d):
+        candidatos = d.find_elements(By.ID, "botaoProtocolar")
+        if not candidatos:
+            candidatos = d.find_elements(
+                By.XPATH, "//button[contains(normalize-space(.), 'Protocolar')]"
+            )
+        for candidato in candidatos:
+            if not candidato.is_displayed():
+                continue
+            try:
+                item = candidato.find_element(By.XPATH, "ancestor::li[1]")
+                if "disabled" in (item.get_attribute("class") or "").split():
+                    continue
+            except Exception:
+                pass
+            return candidato
+        return False
+
+    botao = WebDriverWait(driver, timeout).until(_link_habilitado)
     log("Clicando em 'Protocolar' - INICIANDO O ENVIO DA PETICAO...")
-    botao.click()
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", botao)
+    try:
+        botao.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", botao)
+    WebDriverWait(driver, timeout).until(
+        EC.visibility_of_element_located(
+            (By.CSS_SELECTOR, "button.confirm-button.btn-success")
+        )
+    )
 
 
-def confirmar_envio_peticao_esaj(driver, log=print, timeout=15):
+def confirmar_envio_peticao_esaj(driver, log=print, timeout=15, nome_certificado=NOME_CERTIFICADO_PADRAO):
     """
     Clica 'SIM' na caixinha de confirmacao 'Confirma o envio da petição?'
     (confirmado pelo usuario em 2026-08-02, class='btn btn-block
     confirm-button btn-success') que aparece depois de clicar 'Protocolar'
     (ver clicar_protocolar_esaj). ESSE CLIQUE E O PONTO SEM VOLTA - depois
     dele a peticao esta protocolada de verdade, nao ha como desfazer.
+
+    Relato do usuario 2026-08-05 (resolucao manual TJAL/Rogerio Francisco
+    Barbosa de Lins): depois do clique em 'SIM', enquanto o e-SAJ assina os
+    arquivos (spinner), o token FISICO pode pedir o PIN de novo - operacao
+    de assinatura separada do login. Ate aqui esse watcher so rodava
+    durante o LOGIN (ver entrar_por_certificado_e_aguardar) e ja tinha
+    terminado (thread.join) bem antes de chegar neste ponto do fluxo, entao
+    uma eventual janela de PIN aqui ficava sem preenchimento automatico.
+    Sobe um watcher novo, dedicado a esta etapa, ANTES do clique em 'SIM'.
     """
     botao = WebDriverWait(driver, timeout).until(
         EC.element_to_be_clickable((By.CSS_SELECTOR, "button.confirm-button.btn-success"))
     )
+
+    pin = pin_certificado.obter_pin_por_certificado(nome_certificado)
+    if not pin:
+        log(f"   AVISO: nenhum PIN cadastrado para '{nome_certificado}' - se o token pedir PIN na assinatura, não será preenchido automaticamente.")
+    timeout_observador_pin = 180
+    pin_thread = threading.Thread(
+        target=pin_certificado.observar_e_preencher_pin,
+        args=(pin,),
+        kwargs={"log": log, "timeout": timeout_observador_pin},
+        daemon=True,
+    )
+    pin_thread.start()
+
     log("Clicando em 'SIM' - PETICAO SENDO PROTOCOLADA...")
     try:
         botao.click()
@@ -1238,18 +3196,90 @@ def confirmar_envio_peticao_esaj(driver, log=print, timeout=15):
         log(f"   Clique normal falhou ({_mensagem_curta_generica(e)}) - tentando clique via JavaScript.")
         driver.execute_script("arguments[0].click();", botao)
 
-    time.sleep(2)
+    WebDriverWait(driver, 60).until(
+        lambda d: (
+            MENSAGEM_ERRO_PARTES_ESAJ in _texto_pagina_esaj_normalizado(d)
+            or not any(
+                e.is_displayed()
+                for e in d.find_elements(
+                    By.CSS_SELECTOR, "button.confirm-button.btn-success"
+                )
+            )
+        )
+    )
+
+    def _estado_final(d):
+        texto = _texto_pagina_esaj_normalizado(d)
+        if MENSAGEM_ERRO_PARTES_ESAJ in texto:
+            return "erro_partes"
+        if protocolo_esaj_confirmado(d):
+            return "protocolado"
+        # Enquanto existir "Assinando N arquivos...", o envio AINDA está
+        # em processamento e não pode ser reportado como não reconhecido.
+        return False
+
+    try:
+        estado = WebDriverWait(driver, max(300, timeout)).until(_estado_final)
+    except Exception as e:
+        texto = _texto_pagina_esaj_normalizado(driver)
+        if "ASSINANDO" in texto and "ARQUIV" in texto:
+            raise RuntimeError(
+                "e-SAJ continua assinando os arquivos após 300s; a aba foi mantida e o protocolo não foi dado como concluído"
+            ) from e
+        raise RuntimeError(
+            "e-SAJ terminou a confirmação, mas não exibiu nem número de processo nem erro identificável após 300s"
+        ) from e
+
+    if estado == "erro_partes":
+        _fechar_aviso_erro_partes_esaj(driver, log=log)
+        raise ErroCadastroPartesEsaj(
+            "Existem campos vazios ou com erros de preenchimento no cadastro de partes"
+        )
+
     log("=" * 70)
-    log(f"PETICAO PROTOCOLADA. URL final: {driver.current_url}")
+    log(f"PROTOCOLO e-SAJ CONFIRMADO APÓS A ASSINATURA. URL atual: {driver.current_url}")
     log(f"Titulo da pagina: {driver.title}")
     log("=" * 70)
 
 
+def protocolo_esaj_confirmado(driver):
+    """Detecta resultado pós-protocolo sem depender de domínio/tribunal."""
+    try:
+        texto = driver.find_element(By.TAG_NAME, "body").text or ""
+    except Exception:
+        return False
+    tem_numero_cnj = bool(
+        re.search(r"\b\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4}\b", texto)
+    )
+    texto_norm = verificar_minuta._sem_acento(texto).upper()
+    tem_confirmacao = any(
+        marcador in texto_norm
+        for marcador in (
+            "PROCESSO DISTRIBUIDO",
+            "PETICAO PROTOCOLADA",
+            "PROTOCOLADO COM SUCESSO",
+            "PROTOCOLO REALIZADO",
+        )
+    )
+    saiu_do_formulario = "/petpg/peticoes/inicial/" not in (
+        driver.current_url or ""
+    ).lower()
+    return tem_numero_cnj and (tem_confirmacao or saiu_do_formulario)
+
+
 # ---------------------------------------------------------------------
-# Tela 'Consulta de Peticoes' (.../petpg/peticoes/consulta) - e-SAJ TJSP
+# Tela 'Consulta de Peticoes' (.../petpg/peticoes/consulta) - motor e-SAJ
 # ---------------------------------------------------------------------
 
-URL_CONSULTA_PETICOES_ESAJ = "https://esaj.tjsp.jus.br/petpg/peticoes/consulta"
+CAMINHO_CONSULTA_PETICOES_ESAJ = "/petpg/peticoes/consulta"
+
+
+def _url_consulta_peticoes_esaj(driver):
+    """Monta a consulta no mesmo host e-SAJ da aba, sem domínio de TJ fixo."""
+    partes = urlsplit(driver.current_url or "")
+    if not partes.scheme or not partes.netloc:
+        raise RuntimeError("nao consegui identificar o host do e-SAJ na URL atual")
+    return f"{partes.scheme}://{partes.netloc}{CAMINHO_CONSULTA_PETICOES_ESAJ}"
 
 
 def _esta_na_tela_consulta_peticoes_esaj(driver):
@@ -1277,7 +3307,7 @@ def _linha_da_peticao_esaj(botao_continuar):
 
 def continuar_peticao_em_cadastramento_esaj(driver, texto_busca_cliente, log=print, timeout=15):
     """
-    Na tela 'Consulta de Petições' do e-SAJ (URL_CONSULTA_PETICOES_ESAJ),
+    Na tela 'Consulta de Petições' do mesmo host e-SAJ da aba atual,
     acha a linha da tabela cujo texto contenha 'texto_busca_cliente' (ex.:
     nome do autor ou do reu) e clica no botao 'continuar' (confirmado pelo
     usuario em 2026-08-02, class='btn btn-secondary btn-sm
@@ -1308,7 +3338,7 @@ def continuar_peticao_em_cadastramento_esaj(driver, texto_busca_cliente, log=pri
     adivinhacao).
     """
     if not _esta_na_tela_consulta_peticoes_esaj(driver):
-        driver.get(URL_CONSULTA_PETICOES_ESAJ)
+        driver.get(_url_consulta_peticoes_esaj(driver))
 
     botoes = WebDriverWait(driver, timeout).until(
         lambda d: d.find_elements(By.CSS_SELECTOR, "button.botao-continuar-editar-peticao") or None

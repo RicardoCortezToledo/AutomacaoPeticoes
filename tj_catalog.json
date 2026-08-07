@@ -167,7 +167,7 @@
     "tribunal": "Tribunal de Justiça do Estado do Rio de Janeiro",
     "sistema": "eproc",
     "url_login_advogado": "https://eproc1g.tjrj.jus.br/eproc/",
-    "observacoes": "ATUALIZADO em 30/07/2026 (confirmado pelo usuario ao vivo): o PJe do RJ NAO e mais um fallback valido (nao existe mais como opcao pratica de peticionamento) - removido 'sistema_fallback'/'url_login_fallback' de proposito, NAO adicionar de volta sem confirmar com o usuario antes. Historico: TJRJ iniciou migração do PJe pro eproc desde set/2024, gradual por competência. Cadastro eproc exige primeiro acesso com certificado digital mesmo pra quem já tinha cadastro no PJe. REGRA DE NEGOCIO (confirmada pelo escritorio em 31/07/2026): a peticao SEMPRE vai pra mesma regional/foro que consta na minuta - nunca redirecionar pra outra regional (ex.: foro central da capital) so porque a arvore de assuntos dessa regional nao tem 'Dano material'/'Jogo' (caso real: cliente na 'Regional do Méier'). Ver eproc_peticionar.TEXTO_ASSUNTO_FALLBACK_2 ('Direito Civil') pro 3o nivel de fallback dentro da MESMA regional.",
+    "observacoes": "ATUALIZADO em 04/08/2026: o PJe do RJ NAO e mais um fallback valido; o TJRJ usa eproc para novas distribuições cíveis. A peticao SEMPRE vai para a mesma comarca/regional da minuta. REGRA UNIVERSAL DE ASSUNTO: procurar e confirmar Jogo/Jogo e Aposta primeiro; somente se não existir, tentar Dano material. Nunca selecionar qualquer folha genérica de Direito Civil. Incidente Samuel Werick/Resende: bloquear Localidade/Competência de Família e toda especialização incompatível; preferir a opção genérica Resende/Vara de Resende e parar diante de ambiguidade.",
     "confianca": "media"
   },
   "RN": {

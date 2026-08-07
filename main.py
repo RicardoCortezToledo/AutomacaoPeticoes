@@ -5,16 +5,17 @@ Fluxo:
 1. Autentica no Google Drive (OAuth Desktop).
 2. Baixa/atualiza o PDF "Pipeline Ludopatia.pdf".
 3. Localiza a pasta Torres & Viana > Clientes.
-4. Baixa localmente as pastas "CONFERIDO ..." (clientes com peticao ja conferida),
+4. Baixa localmente as pastas que contenham tanto "🔵" quanto "CONFERIDO"
+   (em qualquer posição no nome; clientes com peticao ja conferida),
    pulando quem ja tem PROTOCOLADO.txt local e quem ainda tem pendencia real de
    documentos no nome da pasta (so "CONFERIDO" puro ou "(FALTA: apoio)" baixam).
 4b. Remove pastas locais desatualizadas de clientes que o Drive ja marca como
     "DISTRIBUIDO" (caso ja concluido, pasta local nao e mais necessaria).
-5. Para cada cliente, se houver um PDF de minuta na raiz da pasta do cliente
-   (identificado pela palavra "MINUTA" no nome, com ou sem o prefixo emoji+CONFERIDO):
-   a. Se ainda tiver o prefixo "CONFERIDO", renomeia o PDF (local + Drive), tirando
-      esse prefixo - so acontece uma vez, na primeira execucao apos ficar pronto.
-   b. Sempre (renomeado agora ou em execucao anterior) checa se o PDF ainda tem
+5. Para cada cliente, usa prioritariamente o PDF oficial "🔵 CONFERIDO ... MINUTA"
+   na raiz e remove apenas a minuta local obsoleta sem esse marcador:
+   a. Preserva o nome oficial local e no Drive; o marcador é retirado somente
+      da cópia temporária criada para upload no tribunal.
+   b. Sempre checa se o PDF oficial ainda tem
       colchete '[' pendente (ex: "[CONFERIR: ...]"): se tiver, marca inconsistencia
       (cria "🔴 INCONSISTENCIA CONFERIDO" local + Drive) e fica de fora da fila.
    c. Senao (sem colchete pendente): coleta os dados completos da minuta (valor da
@@ -44,6 +45,7 @@ import sys
 import time
 
 import configuracoes
+import controle_execucao
 import drive_client
 import eproc_peticionar
 import gerar_imagem_pendencias
@@ -84,6 +86,14 @@ RE_PDF_CONFERIDO_PREFIXO = re.compile(r"^[^A-Za-z0-9]*CONFERIDO[\s\-–—:]*", 
 # Primeiro parentese "(...)" de um nome (ex: pasta "Nome — CONFERIDO (FALTAM DOCS)
 # (FALTA: procuracao, ...)" -> so pega "FALTAM DOCS", o primeiro).
 RE_PRIMEIRO_PARENTESE = re.compile(r"\(([^)]+)\)")
+
+
+def _pasta_tem_status_conferido(nome):
+    """Bola azul + palavra CONFERIDO, em qualquer posição e separadas ou não."""
+    normalizado = verificar_minuta._sem_acento(nome or "").upper()
+    return EMOJI_CONFERIDO_OK in (nome or "") and bool(
+        re.search(r"\bCONFERIDO\b", normalizado)
+    )
 
 
 def log(msg, level=None):
@@ -273,6 +283,7 @@ def _baixar_cliente_seletivo(servico, pasta_id, destino_local, log):
             caminho_item = os.path.join(destino_local, drive_client.nome_seguro(item["name"]))
             drive_client.baixar_arquivo_se_necessario(servico, item, caminho_item, log=log)
 
+    _remover_minutas_locais_obsoletas(destino_local, log)
     return destino_local
 
 
@@ -307,8 +318,7 @@ def passo4_baixar_pastas_conferido(servico, clientes_folder_id):
     TERMOS_BLOQUEADOS_CONFERIDO = ("DISTRIBUIDO", "DESISTENCIA", "NAO DISTRIBUIR")
     conferidas = [
         f for f in todas
-        if EMOJI_CONFERIDO_OK in f["name"]
-        and PREFIXO_CONFERIDO in f["name"].strip().upper()
+        if _pasta_tem_status_conferido(f["name"])
         and not any(t in verificar_minuta._sem_acento(f["name"]).upper() for t in TERMOS_BLOQUEADOS_CONFERIDO)
     ]
 
@@ -316,6 +326,7 @@ def passo4_baixar_pastas_conferido(servico, clientes_folder_id):
 
     clientes = []
     for idx, pasta in enumerate(conferidas, 1):
+        controle_execucao.verificar_pausa()
         # So baixa CONFERIDO "puro" (sem parentese) ou "(FALTA: apoio)" - Documentos
         # de Apoio nao e obrigatorio pra protocolar, entao continua baixando. Qualquer
         # outra pendencia real (ex: "(FALTA: extratos)", "(FALTAM DOCS)") NAO baixa
@@ -416,14 +427,15 @@ def passo4b_limpar_pastas_distribuidas_no_drive(servico, clientes_folder_id):
 
     removidas = 0
     for pasta_drive in distribuidas_drive:
-        nome_limpo_drive = _nome_cliente_limpo(pasta_drive["name"])
+        identidade_drive = _identidade_cliente_para_sincronizar_status(pasta_drive["name"])
         for nome_local in os.listdir(BASE_DIR):
             caminho_local = os.path.join(BASE_DIR, nome_local)
             if not os.path.isdir(caminho_local):
                 continue
-            if "CONFERIDO" not in nome_local.strip().upper():
+            if not _pasta_tem_status_conferido(nome_local):
                 continue
-            if _nome_cliente_limpo(nome_local) != nome_limpo_drive:
+            identidade_local = _identidade_cliente_para_sincronizar_status(nome_local)
+            if identidade_local != identidade_drive:
                 continue
 
             log(
@@ -449,37 +461,57 @@ def _localizar_pdf_minuta(pasta_local):
     """
     if not os.path.isdir(pasta_local):
         return None
-    for nome in os.listdir(pasta_local):
-        if nome.lower().endswith(".pdf") and "MINUTA" in verificar_minuta._sem_acento(nome):
-            return nome
-    return None
+    candidatos = sorted(
+        nome for nome in os.listdir(pasta_local)
+        if nome.lower().endswith(".pdf")
+        and "MINUTA" in verificar_minuta._sem_acento(nome)
+    )
+    oficiais = [nome for nome in candidatos if RE_PDF_CONFERIDO_PREFIXO.match(nome)]
+    if len(oficiais) > 1:
+        raise RuntimeError(
+            f"Mais de uma minuta oficial '🔵 CONFERIDO' em '{pasta_local}': {oficiais}"
+        )
+    if oficiais:
+        return oficiais[0]
+    return candidatos[0] if candidatos else None
 
 
-def _renomear_pdf_conferido(servico, r, nome_atual, restante):
+def _remover_minutas_locais_obsoletas(pasta_local, logger=log):
+    """Apaga só rascunhos locais quando a minuta oficial azul existe.
+
+    O Google Drive permanece intocado. A minuta oficial também permanece
+    com seu nome original; somente as cópias sem o prefixo CONFERIDO são
+    removidas da raiz da pasta do cliente.
     """
-    Renomeia o PDF APENAS LOCALMENTE, tirando o prefixo emoji+CONFERIDO
-    (ex.: "🔵 CONFERIDO - Minuta Acao Ludopatia - Nome (PREMIUM).pdf" ->
-    "Minuta Acao Ludopatia - Nome (PREMIUM).pdf"). O arquivo no Google Drive
-    NUNCA e renomeado - deve permanecer com o nome original de sempre. Retorna
-    o nome final do arquivo (novo, ou o original se nao foi possivel renomear).
-    """
-    pasta_local = r["local"]
-    novo_nome = f"{restante}.pdf"
-
-    if novo_nome == nome_atual:
-        return nome_atual
-
-    caminho_atual = os.path.join(pasta_local, nome_atual)
-    caminho_novo = os.path.join(pasta_local, novo_nome)
-
-    if os.path.exists(caminho_novo):
-        log(f"    AVISO: ja existe '{novo_nome}' em '{pasta_local}' - mantendo nome original para nao sobrescrever.")
-        return nome_atual
-
-    os.rename(caminho_atual, caminho_novo)
-    log(f"    OK: PDF renomeado localmente para '{novo_nome}' (Google Drive mantido com o nome original).")
-
-    return novo_nome
+    if not os.path.isdir(pasta_local):
+        return []
+    candidatos = sorted(
+        nome for nome in os.listdir(pasta_local)
+        if nome.lower().endswith(".pdf")
+        and "MINUTA" in verificar_minuta._sem_acento(nome)
+    )
+    oficiais = [nome for nome in candidatos if RE_PDF_CONFERIDO_PREFIXO.match(nome)]
+    if not oficiais:
+        return []
+    if len(oficiais) > 1:
+        raise RuntimeError(
+            f"Mais de uma minuta oficial '🔵 CONFERIDO' em '{pasta_local}': {oficiais}"
+        )
+    removidos = []
+    for nome in candidatos:
+        if nome == oficiais[0]:
+            continue
+        caminho = os.path.abspath(os.path.join(pasta_local, nome))
+        raiz = os.path.abspath(pasta_local)
+        if os.path.dirname(caminho) != raiz:
+            raise RuntimeError(f"Recusei apagar minuta fora da pasta do cliente: {caminho}")
+        os.remove(caminho)
+        removidos.append(nome)
+        logger(
+            f"    OK: rascunho local obsoleto removido: '{nome}'. "
+            f"A minuta oficial mantida e '{oficiais[0]}'."
+        )
+    return removidos
 
 
 def _nome_cliente_limpo(nome_pasta_cliente):
@@ -495,6 +527,19 @@ def _nome_cliente_limpo(nome_pasta_cliente):
     ao marcar o cliente em foco).
     """
     return verificar_minuta.nome_cliente_limpo(nome_pasta_cliente)
+
+
+def _identidade_cliente_para_sincronizar_status(nome_pasta_cliente):
+    """Chave para comparar a pasta CONFERIDO local com DISTRIBUIDO no Drive.
+
+    ``[REG]`` orienta outras regras juridicas do programa, mas nao integra o
+    nome da pessoa e pode existir somente de um lado. A remocao fica restrita
+    a esta comparacao para preservar o marcador no restante do fluxo.
+    """
+    texto = re.sub(r"\[\s*REG\s*\]", "", nome_pasta_cliente or "", flags=re.IGNORECASE)
+    texto = _nome_cliente_limpo(texto)
+    texto = verificar_minuta._sem_acento(texto).upper()
+    return re.sub(r"[^A-Z0-9]+", " ", texto).strip()
 
 
 def _remover_pasta_local_desatualizada(nome_pasta_atual):
@@ -653,6 +698,16 @@ def _montar_mensagem_atencao_manual(precisam_atencao):
     )
 
 
+def _montar_mensagem_pendencias_vermelhas(inconsistencias_pdf):
+    """Monta no Telegram a mesma lista de pendencias vermelhas da GUI."""
+    linhas = ["🔴 CLIENTES COM PENDÊNCIAS"]
+    for idx, item in enumerate(inconsistencias_pdf, 1):
+        pagina = item.get("pagina") or "-"
+        nome = item.get("nome") or "Cliente não identificado"
+        linhas.append(f"{idx}. [CONFERIR] - pág. {pagina} - {nome}")
+    return "\n".join(linhas)
+
+
 def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
     """
     Primeira passada por todos os clientes baixados: detecta inconsistencia
@@ -686,6 +741,8 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
         nome_limpo = _nome_cliente_limpo(nome_cliente)
         log(f"  Cliente: '{nome_cliente}'")
 
+        _remover_minutas_locais_obsoletas(pasta_local, log)
+
         pdf_conferido = _localizar_pdf_minuta(pasta_local)
 
         if pdf_conferido:
@@ -693,10 +750,15 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
             if match_prefixo:
                 sem_extensao = os.path.splitext(pdf_conferido)[0]
                 restante = RE_PDF_CONFERIDO_PREFIXO.sub("", sem_extensao, count=1).strip()
-                log(f"    OK: PDF '{pdf_conferido}' encontrado -> identificador: '{restante}'")
-                pdf_conferido = _renomear_pdf_conferido(servico, cliente, pdf_conferido, restante)
+                log(
+                    f"    OK: minuta oficial '{pdf_conferido}' selecionada "
+                    f"(nome de upload: '{restante}.pdf'; original local preservado)."
+                )
             else:
-                log(f"    OK: PDF da minuta '{pdf_conferido}' encontrado (ja renomeado antes).")
+                log(
+                    f"    AVISO: minuta sem o marcador oficial encontrada: '{pdf_conferido}'. "
+                    "Ela so sera usada porque nao existe uma '🔵 CONFERIDO' nesta pasta."
+                )
 
             caminho_pdf = os.path.join(pasta_local, pdf_conferido)
             marcacao = verificar_pdf.localizar_marcacao_pendente(caminho_pdf)
@@ -800,11 +862,6 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
         gerar_imagem_pendencias.gerar_imagem(pendencias, CAMINHO_IMAGEM_PENDENCIAS)
         log("=" * 70)
         log(f"OK: imagem com {len(pendencias)} pendencia(s) salva em '{CAMINHO_IMAGEM_PENDENCIAS}'.")
-        telegram_alertas.enviar_foto(
-            CAMINHO_IMAGEM_PENDENCIAS,
-            legenda=f"Pendências de clientes ({len(pendencias)})",
-            log=log,
-        )
     else:
         log("=" * 70)
         log("OK: nenhuma pendencia encontrada nesta execucao - imagem nao gerada.")
@@ -812,7 +869,6 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
     texto_estatisticas = _montar_estatisticas(len(clientes), nomes_inconsistentes)
     log("=" * 70)
     log(f"ESTATISTICAS:\n{texto_estatisticas}")
-    telegram_alertas.enviar_alerta(texto_estatisticas, log=log)
 
     return clientes_prontos, inconsistencias_pdf
 
@@ -1080,7 +1136,22 @@ def main():
         texto_atencao = _montar_mensagem_atencao_manual(falhas_eproc)
         log("=" * 70)
         log(f"PRECISAM DE ATENCAO MANUAL:\n{texto_atencao}")
-        telegram_alertas.enviar_alerta(texto_atencao, log=log, parse_mode="HTML")
+
+    # Envia somente as linhas vermelhas da fila, uma unica vez e apenas
+    # quando a fila chegou ao fim normalmente. Isso inclui o caso em que o
+    # ultimo cliente foi encerrado pelo botao "Proximo Cliente". "Sair" e
+    # uma interrupcao, nao o encerramento normal da fila, e nao dispara.
+    if not interrompido and inconsistencias_pdf:
+        texto_pendencias = _montar_mensagem_pendencias_vermelhas(inconsistencias_pdf)
+        log("=" * 70)
+        log("Enviando ao Telegram os clientes com pendencias (linhas vermelhas da fila)...")
+        telegram_alertas.enviar_alerta(
+            texto_pendencias,
+            log=log,
+            ignorar_toggle=True,
+        )
+    elif not interrompido:
+        log("OK: fila finalizada sem clientes vermelhos - nenhum Telegram de pendencias enviado.")
 
     log("#" * 70)
     log("PROCESSO CONCLUIDO.")

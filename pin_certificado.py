@@ -77,15 +77,71 @@ def obter_pin_por_certificado(nome_certificado):
     return None
 
 
-def _handles_janelas_visiveis():
-    handles = set()
+def _janelas_candidatas():
+    """
+    Gera pares (janela, aninhada) tanto de janelas de nivel superior do
+    Desktop (caso do e-SAJ/extensao Lacuna Web PKI, ja validado ao vivo -
+    'aninhada=False') quanto de janelas ANINHADAS dentro de um processo de
+    navegador Chromium ('Chrome_WidgetWin_1', 'aninhada=True') - caso do
+    eProc e do Projudi, confirmado ao vivo em 2026-08-06 (Projudi/TJPR): o
+    dialogo nativo 'Introduzir PIN' nao aparecia nunca em Desktop().windows()
+    porque e uma janela filha renderizada dentro da propria janela do
+    navegador (mesmo padrao ja documentado pro dialogo de selecao de
+    certificado do eProc), nao top-level.
+    """
     for win in Desktop(backend="uia").windows():
         try:
-            if win.is_visible():
-                handles.add(win.handle)
+            eh_navegador = win.element_info.class_name == "Chrome_WidgetWin_1"
+        except Exception:
+            eh_navegador = False
+        if not eh_navegador:
+            # SEGURANCA: a propria janela do navegador NUNCA e considerada
+            # candidata top-level - descendants() dela inclui TUDO
+            # recursivamente (inclusive os campos do dialogo aninhado la
+            # dentro), entao ela "bateria" no filtro de PIN so por
+            # coincidencia de conter o campo certo em algum lugar da arvore,
+            # mas o codigo pegaria edits[0] (normalmente a barra de
+            # endereco), nao necessariamente o campo que causou o match -
+            # risco real de digitar '1234' no campo errado da pagina.
+            yield win, False
+            continue
+        try:
+            for aninhada in win.descendants(control_type="Window"):
+                yield aninhada, True
         except Exception:
             continue
-    return handles
+
+
+def _identificador_janela(win, aninhada):
+    """
+    Identificador usado so pra saber se uma janela 'ja existia antes' de
+    comecar a observar. Handle real de HWND pras top-level (confiavel,
+    igual sempre foi) - janelas aninhadas do Chromium nem sempre expoem um
+    HWND proprio, entao usa titulo+control_type como aproximacao (pior caso:
+    se a MESMA janela aninhada fechar e abrir de novo com o mesmo titulo
+    durante a mesma observacao, seria tratada como 'ja vista' - aceitavel,
+    o cenario real e so 1 abertura por tentativa de login).
+    """
+    try:
+        if not aninhada:
+            return ("top", win.handle)
+        return ("aninhada", win.window_text(), win.element_info.control_type)
+    except Exception:
+        return None
+
+
+def _identificadores_janelas_visiveis():
+    ids_vistos = set()
+    for win, aninhada in _janelas_candidatas():
+        try:
+            if not win.is_visible():
+                continue
+        except Exception:
+            continue
+        ident = _identificador_janela(win, aninhada)
+        if ident is not None:
+            ids_vistos.add(ident)
+    return ids_vistos
 
 
 def _achar_botao_confirmar(win):
@@ -97,6 +153,76 @@ def _achar_botao_confirmar(win):
         except Exception:
             continue
     return None
+
+
+def selecionar_certificado_nativo(nome_certificado, log=print, timeout=30, intervalo=0.5):
+    """
+    Espera o dialogo NATIVO do Chromium 'Select a certificate for
+    authentication'/'Selecione um certificado' (autenticacao TLS por
+    certificado de cliente - mesmo tipo de dialogo ja documentado pro eProc,
+    aninhado dentro da janela do navegador, confirmado ao vivo em 2026-08-06
+    no Projudi/TJPR) aparecer, seleciona a entrada cujo nome COMECA COM
+    'nome_certificado' e clica OK.
+
+    Cada certificado aparece como um controle 'List' proprio dentro do
+    dialogo (confirmado ao vivo - NAO sao itens dentro de uma unica lista),
+    com nome completo tipo 'VITOR ANDRE VIANA, AC OAB G3, VITOR ANDRE VIANA
+    (01/08/2024 ~ 01/08/2027), , 8/1/2024' - por isso a comparacao e
+    'comeca com', nunca igualdade exata.
+
+    Se houver mais de uma entrada comecando com o mesmo nome (2 tokens do
+    mesmo advogado), pega a ULTIMA da lista - mesma regra ja usada pro
+    e-SAJ/eproc (token fisico mais recente costuma vir depois do antigo/
+    nuvem na ordem que o Windows lista os certificados).
+
+    Retorna True se selecionou e confirmou, False se o dialogo nao apareceu
+    dentro do timeout (ex.: sessao ja estava autenticada e o dialogo nunca
+    surgiu) ou se nenhuma entrada bateu com o nome - NUNCA levanta excecao,
+    quem chama decide o que fazer com o retorno.
+    """
+    fim = time.time() + timeout
+    while time.time() < fim:
+        for win, aninhada in _janelas_candidatas():
+            if not aninhada:
+                continue
+            try:
+                if not win.is_visible():
+                    continue
+                titulo = (win.window_text() or "").upper()
+                if "CERTIFICATE" not in titulo and "CERTIFICADO" not in titulo:
+                    continue
+                candidatos = [
+                    el for el in win.descendants(control_type="List")
+                    if (el.element_info.name or "").strip().upper().startswith(nome_certificado.upper())
+                ]
+                if not candidatos:
+                    log(
+                        f"  AVISO: dialogo de selecao de certificado apareceu, mas nenhuma "
+                        f"entrada comeca com '{nome_certificado}'."
+                    )
+                    return False
+                escolhido = candidatos[-1]
+                log(f"  [CERTIFICADO] Selecionando: {escolhido.element_info.name!r}")
+                escolhido.click_input()
+                time.sleep(0.3)
+                botao_ok = next(
+                    (
+                        b for b in win.descendants(control_type="Button")
+                        if (b.element_info.name or "").strip().upper() == "OK"
+                    ),
+                    None,
+                )
+                if botao_ok is None:
+                    log("  AVISO: botao OK nao encontrado no dialogo de selecao de certificado.")
+                    return False
+                botao_ok.click_input()
+                log("  [CERTIFICADO] 'OK' clicado - aguardando token/PIN.")
+                return True
+            except Exception:
+                continue
+        time.sleep(intervalo)
+    log(f"  [CERTIFICADO] dialogo de selecao nao apareceu em {timeout}s (sessao pode ja estar autenticada).")
+    return False
 
 
 def _janela_parece_pin(win, edits):
@@ -120,15 +246,18 @@ def observar_e_preencher_pin(pin, log=print, timeout=180, intervalo=1.5):
         log("  AVISO: nenhum PIN fornecido - PIN nao sera preenchido automaticamente (fica manual).")
         return False
 
-    handles_antes = _handles_janelas_visiveis()
+    ids_antes = _identificadores_janelas_visiveis()
     log(f"  [PIN] Observando ate {timeout}s por uma janela de PIN do certificado...")
 
     fim = time.time() + timeout
     while time.time() < fim:
         try:
-            for win in Desktop(backend="uia").windows():
+            for win, aninhada in _janelas_candidatas():
                 try:
-                    if not win.is_visible() or win.handle in handles_antes:
+                    if not win.is_visible():
+                        continue
+                    ident = _identificador_janela(win, aninhada)
+                    if ident is not None and ident in ids_antes:
                         continue
                     edits = win.descendants(control_type="Edit")
                     if not edits or not _janela_parece_pin(win, edits):
@@ -137,8 +266,18 @@ def observar_e_preencher_pin(pin, log=print, timeout=180, intervalo=1.5):
                     titulo = win.window_text() or "(sem titulo)"
                     campo = edits[0]
                     campo.click_input()
+                    # SEGURANCA: type_keys ACRESCENTA, nunca substitui - se o
+                    # campo ja tiver algum caractere residual (confirmado ao
+                    # vivo em 2026-08-06, Projudi/TJPR: um "*" ja aparecia no
+                    # campo antes de qualquer preenchimento automatico), o
+                    # PIN resultante fica ERRADO (ex.: "*1234" em vez de
+                    # "1234") - risco real de consumir uma tentativa no token
+                    # fisico. Limpa com BACKSPACE (mais confiavel que Ctrl+A
+                    # num campo nativo mascarado, onde nao da pra conferir o
+                    # resultado visualmente) antes de digitar.
+                    campo.type_keys("{BACKSPACE 15}")
                     campo.type_keys(pin, with_spaces=True)
-                    log(f"  [PIN] Janela '{titulo}' encontrada - PIN preenchido.")
+                    log(f"  [PIN] Janela '{titulo}' encontrada - campo limpo e PIN preenchido.")
 
                     botao = _achar_botao_confirmar(win)
                     if botao:

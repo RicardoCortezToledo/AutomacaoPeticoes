@@ -1,0 +1,1465 @@
+"""Automacao state-aware do cadastro de acao no Projudi.
+
+Mapeado ao vivo no Projudi/TJPR em 05/08/2026. A funcao publica nunca
+presume que a tela permaneceu no passo anterior: antes de cada acao entra
+novamente nos frames e classifica o conteudo atual. Identidades de partes
+sao travadas pelo CPF/CNPJ exato; posicao de linha ou ordem de resultados
+nunca e usada como identidade.
+
+O protocolo final nao e clicado por este modulo enquanto os passos 5 a 9
+nao tiverem sido observados e validados ao vivo.
+"""
+import re
+import time
+import unicodedata
+
+import controle_execucao
+from selenium.common.exceptions import (
+    ElementClickInterceptedException,
+    ElementNotInteractableException,
+    InvalidElementStateException,
+    StaleElementReferenceException,
+    TimeoutException,
+)
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import Select, WebDriverWait
+
+
+TENTATIVAS = 3
+# O Projudi faz varias navegacoes completas dentro do mesmo iframe. Em
+# producao, a passagem Confirmacao da Parte -> Enderecos ja levou pouco
+# mais de 25 s. Esperar 45 s evita declarar erro enquanto o servidor ainda
+# esta respondendo; cada espera continua condicionada ao estado da tela.
+TIMEOUT = 45
+
+# A PRIMEIRA vez que QUALQUER dialogo flutuante (div.dialog iframe) abre
+# numa sessao de navegador e visivelmente mais lenta (JS/CSS/AJAX ainda sem
+# cache) do que as demais - confirmado ao vivo em 2026-08-06 em DOIS
+# dialogos diferentes: 'Endereco -' (_entrar_dialogo_com_elemento) e,
+# depois, o popup de busca 'Selecao de Parte' (_entrar_dialogo) - o
+# PRIMEIRO dialogo de qualquer tipo aberto na sessao inteira (autor da
+# Rafaele, antes mesmo de qualquer endereco) travou os 45s inteiros do
+# MESMO jeito, so que numa funcao que ainda nao tinha a folga. Por isso a
+# flag e generica (qualquer dialogo, nao so endereco) - com uma folga curta
+# (1.5s) antes de procurar o iframe, a partir da 2a abertura o Projudi
+# respondia rapido, mas a 1a abertura da sessao continuava estourando os
+# 45s (precisava 'Tentar Novamente'). Flag global (nao por driver/sessao:
+# cada execucao do programa abre um Chrome/Edge novo, entao "processo novo"
+# e "sessao de navegador nova" coincidem aqui).
+_PRIMEIRA_ABERTURA_DIALOGO = True
+
+
+class ProjudiParou(RuntimeError):
+    """Interrompe o cliente atual sem abrir nem alterar o seguinte."""
+
+
+def _sem_acento(valor):
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", str(valor or ""))
+        if not unicodedata.combining(c)
+    )
+
+
+def _normalizar(valor):
+    return re.sub(r"\s+", " ", _sem_acento(valor).upper()).strip()
+
+
+def _digitos(valor):
+    return re.sub(r"\D", "", str(valor or ""))
+
+
+def _log(log, mensagem, nivel=None):
+    try:
+        log(mensagem, nivel) if nivel else log(mensagem)
+    except TypeError:
+        log(mensagem)
+
+
+def entrar_conteudo(driver):
+    """Entra em mainFrame/userMainFrame e retorna o driver nesse contexto."""
+    driver.switch_to.default_content()
+    espera = WebDriverWait(driver, TIMEOUT)
+    espera.until(EC.frame_to_be_available_and_switch_to_it((By.ID, "mainFrame")))
+    espera.until(EC.frame_to_be_available_and_switch_to_it((By.NAME, "userMainFrame")))
+    return driver
+
+
+def _autenticado(driver):
+    """Consulta rápida, sem o timeout longo de ``entrar_conteudo``."""
+    try:
+        driver.switch_to.default_content()
+        principais = driver.find_elements(By.ID, "mainFrame")
+        if not principais:
+            return False
+        driver.switch_to.frame(principais[0])
+        usuarios = driver.find_elements(By.NAME, "userMainFrame")
+        if not usuarios:
+            return False
+        driver.switch_to.frame(usuarios[0])
+        corpo = _normalizar(driver.find_element(By.TAG_NAME, "body").text)
+        return bool(
+            driver.find_elements(By.CSS_SELECTOR, ".currentStep")
+            or "MESA DO(A) ADVOGADO" in corpo
+            or "MESA DO ADVOGADO" in corpo
+            or "CADASTRO DE PROCESSO" in corpo
+        )
+    except Exception:
+        return False
+    finally:
+        try:
+            driver.switch_to.default_content()
+        except Exception:
+            pass
+
+
+def _entrar_contexto(driver, caminho):
+    driver.switch_to.default_content()
+    for by, seletor in caminho:
+        frame = driver.find_element(by, seletor)
+        driver.switch_to.frame(frame)
+
+
+def _localizar_visivel_nos_contextos(driver, by, seletor):
+    """Procura na raiz, topFrame, mainFrame e userMainFrame atual."""
+    contextos = [
+        [],
+        [(By.ID, "topFrame")],
+        [(By.ID, "mainFrame")],
+        [(By.ID, "mainFrame"), (By.NAME, "userMainFrame")],
+    ]
+    for caminho in contextos:
+        try:
+            _entrar_contexto(driver, caminho)
+            elemento = next(
+                (e for e in driver.find_elements(by, seletor) if e.is_displayed() and e.is_enabled()),
+                None,
+            )
+            if elemento is not None:
+                return elemento
+        except Exception:
+            continue
+    driver.switch_to.default_content()
+    return None
+
+
+def entrar_por_certificado_e_aguardar(driver, log=print, intervalo=4):
+    """
+    Clica Certificado Digital e espera indefinidamente o login humano
+    (selecao do certificado na lista nativa + PIN + assinador).
+
+    A selecao automatica do certificado (pin_certificado.selecionar_certificado_nativo)
+    e o watcher de PIN foram tentados aqui em 2026-08-06 e depois REMOVIDOS
+    a pedido explicito do usuario: o dialogo nativo de selecao e, na
+    pratica, a PRIMEIRA coisa da sessao a aparecer, e sofre do mesmo
+    "carregamento frio" que afeta os dialogos internos do Projudi (ver
+    _PRIMEIRA_ABERTURA_DIALOGO) - um teste ao vivo deu timeout com 15s de
+    folga sem achar o dialogo a tempo, caindo no fallback manual mesmo
+    assim. Preferencia confirmada: manter 100% manual aqui (selecionar
+    certificado + digitar PIN) em vez de arriscar mais tempo perdido
+    tentando acertar o timing - as funcoes ainda existem em
+    pin_certificado.py se algum dia fizer sentido retomar isso.
+    """
+    if _autenticado(driver):
+        _log(log, "  OK: sessao do Projudi ja estava autenticada.")
+        return True
+
+    clicado = False
+    ultimo_erro = None
+    xpath_certificado = (
+        "//span[contains(concat(' ',normalize-space(@class),' '),' tipoAcesso ') "
+        "and normalize-space(.)='Certificado Digital']"
+    )
+    for tentativa in range(1, TENTATIVAS + 1):
+        limite = time.time() + 7
+        while time.time() < limite and not clicado:
+            alvo = _localizar_visivel_nos_contextos(driver, By.XPATH, xpath_certificado)
+            if alvo is None:
+                time.sleep(0.4)
+                continue
+            try:
+                acionador = alvo.find_element(By.XPATH, "ancestor::*[@onclick][1]")
+                driver.execute_script("arguments[0].click();", acionador)
+            except Exception as exc:
+                ultimo_erro = exc
+                try:
+                    driver.execute_script(
+                        "const a=arguments[0].closest('a,button,[onclick]'); (a||arguments[0]).click();",
+                        alvo,
+                    )
+                except Exception as fallback_exc:
+                    ultimo_erro = fallback_exc
+                    time.sleep(0.4)
+                    continue
+            clicado = True
+            _log(log, "  OK: Projudi > 'Certificado Digital' clicado; aguardando token/PIN/assinador.")
+            break
+        if not clicado:
+            _log(
+                log,
+                f"  AVISO: card exato 'Certificado Digital' nao localizado no Projudi "
+                f"(tentativa {tentativa}/{TENTATIVAS}); relendo todos os frames.",
+                "WARNING",
+            )
+    if not clicado:
+        raise ProjudiParou(
+            "link 'Certificado Digital' nao foi encontrado na pagina publica do Projudi "
+            f"apos {TENTATIVAS} tentativas: {ultimo_erro or ''}"
+        )
+
+    inicio = time.time()
+    proximo_aviso = 0
+    while not _autenticado(driver):
+        decorrido = int(time.time() - inicio)
+        if decorrido >= proximo_aviso:
+            _log(log, "  Aguardando usuario concluir Token, PIN e Assinador do Projudi...", "WARNING")
+            proximo_aviso = decorrido + intervalo
+        time.sleep(0.75)
+    _log(log, f"  OK: login do Projudi autenticado apos {int(time.time() - inicio)}s; Mesa do Advogado detectada.")
+    return True
+
+
+def _url_interna(driver):
+    try:
+        return driver.execute_script("return location.href") or ""
+    except Exception:
+        return ""
+
+
+def _detectar_dialogo_aberto(driver):
+    """Classifica a DIV modal visivel sem deixar o Selenium dentro dela."""
+    etapa = None
+    for frame in reversed(driver.find_elements(By.CSS_SELECTOR, "div.dialog iframe")):
+        try:
+            if not frame.is_displayed():
+                continue
+            driver.switch_to.frame(frame)
+            corpo = _normalizar(driver.find_element(By.TAG_NAME, "body").text)
+            if _elementos_por_id_ou_nome(driver, "enderecoForm.filtroCep"):
+                etapa = "cadastro_endereco"
+            elif "ENDERECOS" in corpo:
+                etapa = "selecao_endereco"
+            elif "SELECAO DE PARTE" in corpo or driver.find_elements(By.ID, "filtroCpfCnpj"):
+                etapa = "selecao_parte"
+            driver.switch_to.parent_frame()
+            if etapa:
+                return etapa
+        except (StaleElementReferenceException, TimeoutException):
+            try:
+                driver.switch_to.parent_frame()
+            except Exception:
+                pass
+    return None
+
+
+def detectar_etapa(driver):
+    """Classifica a tela que existe agora, sem executar nenhuma acao."""
+    try:
+        entrar_conteudo(driver)
+    except Exception:
+        return "fora_conteudo"
+
+    # A DIV pertence ao conteudo da etapa, mas tem seu proprio iframe. Ela
+    # prevalece sobre a etapa exibida atras: foi assim que o formulario de
+    # endereco aberto automaticamente era confundido com Cadastro de Parte.
+    dialogo = _detectar_dialogo_aberto(driver)
+    if dialogo:
+        return dialogo
+
+    atuais = driver.find_elements(By.CSS_SELECTOR, ".currentStep")
+    atual = _normalizar(atuais[0].text) if atuais else ""
+    corpo = _normalizar(driver.find_element(By.TAG_NAME, "body").text)
+    url = _url_interna(driver).lower()
+
+    if "CADASTRO DE PARTE" in atual:
+        return "cadastro_parte"
+    if atual.startswith("1 - INFORMACOES INICIAIS"):
+        return "informacoes_iniciais"
+    if atual.startswith("2 - TRAMITACAO DO PROCESSO"):
+        return "tramitacao"
+    if atual.startswith("3 - INFORMACOES PROCESSUAIS"):
+        return "informacoes_processuais"
+    if atual.startswith("4 - PARTES DO PROCESSO"):
+        return "partes"
+    if atual.startswith("5 - REPRESENTANTES"):
+        return "representantes"
+    if atual.startswith("6 - ADVOGADOS"):
+        return "advogados"
+    if atual.startswith("7 - INFORMACOES ADICIONAIS"):
+        return "informacoes_adicionais"
+    if atual.startswith("8 - JUNTADA DE DOCUMENTOS"):
+        return "documentos"
+    if atual.startswith("9 - CARACTERISTICAS DO PROCESSO"):
+        return "caracteristicas"
+    if (
+        "MESA DO(A) ADVOGADO" in corpo
+        or "MESA DO ADVOGADO" in corpo
+        or "mesaadvogado" in url
+        or ("ACOES 1" in corpo and "CADASTRAR NOVA ACAO" in corpo)
+    ):
+        return "painel"
+    if "CADASTRO DE PROCESSO" in corpo or "AUTUACAOPROCESSO" in url:
+        return "wizard_desconhecido"
+    return "desconhecida"
+
+
+def _esperar_etapa(driver, esperada, timeout=TIMEOUT):
+    WebDriverWait(driver, timeout).until(lambda d: detectar_etapa(d) == esperada)
+    entrar_conteudo(driver)
+
+
+def _clicar(driver, by, seletor, descricao, log=print, tentativas=TENTATIVAS):
+    ultimo = None
+    for tentativa in range(1, tentativas + 1):
+        try:
+            elemento = WebDriverWait(driver, TIMEOUT).until(
+                EC.element_to_be_clickable((by, seletor))
+            )
+            driver.execute_script(
+                "arguments[0].scrollIntoView({block:'center', inline:'nearest'});", elemento
+            )
+            time.sleep(0.35)
+            elemento.click()
+            return
+        except (ElementClickInterceptedException, StaleElementReferenceException, TimeoutException) as exc:
+            ultimo = exc
+            _log(log, f"  AVISO: {descricao} nao respondeu (tentativa {tentativa}/{tentativas}); relendo a tela.")
+            time.sleep(tentativa)
+    raise ProjudiParou(f"nao consegui {descricao} apos {tentativas} tentativas: {ultimo}")
+
+
+def abrir_nova_acao(driver, log=print):
+    etapa = detectar_etapa(driver)
+    _log(log, f"  PROJUDI: tela observada antes da acao: {etapa} ({_url_interna(driver)}).")
+    if etapa != "painel":
+        return etapa
+    menu = _localizar_visivel_nos_contextos(
+        driver,
+        By.XPATH,
+        "//*[self::a or self::span][contains(normalize-space(.),'Ações 1') and contains(normalize-space(.),'Grau')]",
+    )
+    if menu is None:
+        raise ProjudiParou("menu 'Acoes 1o Grau' nao encontrado na Mesa do Advogado")
+    try:
+        menu.click()
+    except Exception:
+        driver.execute_script(
+            "const a=arguments[0].closest('a,button,[onclick]'); (a||arguments[0]).click();",
+            menu,
+        )
+
+    submenu = WebDriverWait(driver, TIMEOUT).until(
+        lambda d: _localizar_visivel_nos_contextos(
+            d,
+            By.XPATH,
+            "//*[self::a or self::span][normalize-space(.)='Cadastrar Nova Ação' "
+            "or normalize-space(.)='Cadastrar Nova Acao' or normalize-space(.)='Novo Processo']",
+        )
+    )
+    try:
+        submenu.click()
+    except Exception:
+        driver.execute_script(
+            "const a=arguments[0].closest('a,button,[onclick]'); (a||arguments[0]).click();",
+            submenu,
+        )
+    _esperar_etapa(driver, "informacoes_iniciais")
+    _log(log, "  OK: Projudi abriu o Cadastro de Processo no passo 1.")
+    return "informacoes_iniciais"
+
+
+def _selecionar_texto_exato(select_el, texto, descricao):
+    alvo = _normalizar(texto)
+    opcoes = [o for o in Select(select_el).options if _normalizar(o.text) == alvo]
+    if len(opcoes) != 1:
+        vistos = [o.text.strip() for o in Select(select_el).options]
+        raise ProjudiParou(f"{descricao} '{texto}' nao e opcao exata e unica: {vistos[:30]}")
+    Select(select_el).select_by_value(opcoes[0].get_attribute("value"))
+    return opcoes[0].text.strip()
+
+
+def preencher_informacoes_iniciais(driver, dados, log=print):
+    if detectar_etapa(driver) != "informacoes_iniciais":
+        return False
+    entrar_conteudo(driver)
+    nao = driver.find_element(By.ID, "flagProcessoDependenteNao")
+    if not nao.is_selected():
+        nao.click()
+    cidade = dados.get("cidade")
+    if not cidade:
+        raise ProjudiParou("cidade da autora ausente na minuta")
+    escolhido = _selecionar_texto_exato(driver.find_element(By.ID, "codComarca"), cidade, "Comarca")
+    WebDriverWait(driver, TIMEOUT).until(
+        lambda d: len(Select(d.find_element(By.ID, "codAreaDeVaras")).options) > 1
+    )
+    alvo = f"Vara Cível de {cidade}"
+    area = _selecionar_texto_exato(driver.find_element(By.ID, "codAreaDeVaras"), alvo, "Competencia")
+    if "FAMILIA" in _normalizar(area):
+        raise ProjudiParou(f"TRAVA DE SEGURANCA: competencia de Familia rejeitada: {area}")
+    _log(log, f"  OK: Comarca='{escolhido}', competencia='{area}'.")
+    driver.find_element(By.ID, "nextButton").click()
+    _esperar_etapa(driver, "tramitacao")
+    return True
+
+
+def preencher_tramitacao(driver, telefone_autor=None, log=print):
+    if detectar_etapa(driver) != "tramitacao":
+        return False
+    entrar_conteudo(driver)
+    if telefone_autor:
+        alvo = driver.find_element(By.ID, "cemPorcentoDigitalSim")
+    else:
+        alvo = driver.find_element(By.ID, "cemPorcentoDigitalNao")
+    if not alvo.is_selected():
+        alvo.click()
+    if not telefone_autor:
+        motivo = driver.find_element(By.ID, "motivoNegacaoCemPorcentoDigital")
+        motivo.clear()
+        motivo.send_keys("Parte autora não possui telefone informado nos documentos fornecidos.")
+    driver.find_element(By.ID, "nextButton").click()
+    _esperar_etapa(driver, "informacoes_processuais")
+    _log(log, f"  OK: Juizo 100% Digital={'Sim' if telefone_autor else 'Nao (telefone nao informado)' }.")
+    return True
+
+
+def _autocomplete(driver, campo_id, oculto_id, texto, texto_exato, log=print):
+    campo = driver.find_element(By.ID, campo_id)
+    campo.clear()
+    campo.send_keys(texto)
+    alvo = _normalizar(texto_exato)
+    sugestoes = WebDriverWait(driver, TIMEOUT).until(
+        lambda d: [e for e in d.find_elements(By.CSS_SELECTOR, "li") if e.is_displayed() and _normalizar(e.text) == alvo]
+    )
+    if len(sugestoes) != 1:
+        raise ProjudiParou(f"autocomplete '{texto_exato}' nao retornou opcao exata e unica")
+    sugestoes[0].click()
+    WebDriverWait(driver, TIMEOUT).until(lambda d: _digitos(d.find_element(By.ID, oculto_id).get_attribute("value")))
+    valor = driver.find_element(By.ID, oculto_id).get_attribute("value")
+    _log(log, f"  OK: '{texto_exato}' selecionado (codigo {valor}).")
+    return valor
+
+
+def preencher_informacoes_processuais(driver, log=print):
+    if detectar_etapa(driver) != "informacoes_processuais":
+        return False
+    entrar_conteudo(driver)
+    nao = driver.find_element(By.ID, "flagProcessoExecucaoNao")
+    if not nao.is_selected():
+        nao.click()
+    _autocomplete(driver, "descricaoClasseProcessual", "idClasseProcessual", "Procedimento Comum Cível", "7 - Procedimento Comum Cível", log)
+    # Regra universal do projeto: Jogo primeiro; Dano Material somente se
+    # nao existir. No Projudi/TJPR o assunto exato observado foi codigo 9605.
+    try:
+        _autocomplete(driver, "descricaoAssuntoPrincipal", "idAssuntoPrincipal", "Jogo", "9605 - Jogo e Aposta", log)
+    except ProjudiParou:
+        _autocomplete(driver, "descricaoAssuntoPrincipal", "idAssuntoPrincipal", "Dano material", "Dano Material", log)
+    driver.find_element(By.ID, "nextButton").click()
+    _esperar_etapa(driver, "partes")
+    return True
+
+
+def _linhas_partes(driver):
+    return [tr for tr in driver.find_elements(By.CSS_SELECTOR, "table.resultTable tr") if tr.text.strip()]
+
+
+def parte_ja_incluida(driver, documento):
+    entrar_conteudo(driver)
+    esperado = _digitos(documento)
+    return any(esperado and esperado in _digitos(tr.text) for tr in _linhas_partes(driver))
+
+
+def _entrar_dialogo(driver, url_contem=None):
+    """
+    Troca pro iframe do dialogo flutuante atualmente visivel (ex.: popup
+    'Selecao de Parte').
+
+    Pedido explicito do usuario 2026-08-06: o PRIMEIRO dialogo aberto na
+    sessao inteira (popup 'Selecao de Parte' da autora, antes de qualquer
+    formulario de endereco) travou os 45s inteiros do WebDriverWait abaixo
+    (sem mensagem customizada -> 'Message:.' vazio na caixa de decisao) -
+    mesmo sintoma ja corrigido em _entrar_dialogo_com_elemento, so que essa
+    funcao ainda nao tinha a folga. Reusa a mesma flag/logica: folga bem
+    maior (8s) na 1a abertura de QUALQUER dialogo na sessao, 1.5s da 2a em
+    diante.
+    """
+    global _PRIMEIRA_ABERTURA_DIALOGO
+    if _PRIMEIRA_ABERTURA_DIALOGO:
+        time.sleep(8)
+        _PRIMEIRA_ABERTURA_DIALOGO = False
+    else:
+        time.sleep(1.5)
+
+    def _iframe_atual(d):
+        for frame in reversed(d.find_elements(By.CSS_SELECTOR, "div.dialog iframe")):
+            try:
+                src = frame.get_attribute("src") or ""
+                if frame.is_displayed() and (not url_contem or url_contem in src):
+                    return frame
+            except StaleElementReferenceException:
+                continue
+        return False
+
+    iframe = WebDriverWait(driver, TIMEOUT).until(_iframe_atual)
+    driver.switch_to.frame(iframe)
+
+
+def _entrar_dialogo_com_elemento(driver, elemento_id):
+    """
+    Rele o iframe substituido ate o novo formulario realmente existir E
+    estar pronto pra interagir (displayed+enabled), nao so presente no DOM.
+
+    Confirmado ao vivo em 2026-08-05 (Rafaele Cristina Rodrigues Piloto,
+    primeira abertura do formulario 'Endereco -' do autor na sessao): a
+    checagem antiga so olhava se o elemento EXISTIA no DOM
+    (_elementos_por_id_ou_nome) e retornava na hora - na primeira vez que
+    esse dialogo especifico abre na sessao (carregamento mais lento, ainda
+    sem cache), o elemento ja existia mas o Projudi ainda estava
+    finalizando o layout/JS do dialogo; o codigo seguia rapido demais,
+    tentava preencher, e algum WebDriverWait mais a frente (sem mensagem
+    customizada) estourava os 45s inteiros - exibindo 'Message:.' vazio na
+    caixa de decisao. Clicar 'Tentar Novamente' logo em seguida sempre
+    funcionava, porque a essa altura o dialogo ja estava 100% carregado.
+    Por isso agora exige is_displayed()+is_enabled() do elemento real (nao
+    so presenca), com uma pequena folga extra depois de achar.
+
+    Pedido explicito do usuario 2026-08-06: mesmo com a checagem acima,
+    ainda ficava esperando os 45s inteiros na PRIMEIRA abertura do painel
+    (precisava clicar 'Tentar Novamente' pra funcionar). Motivo adicional:
+    o clique que abre o painel (editButton/addButton no chamador) acontece
+    e a funcao ja comeca a PROCURAR o iframe imediatamente - no primeiro
+    carregamento (sem cache), o <iframe> de div.dialog pode nem existir
+    ainda no DOM nos primeiros ciclos de poll, e o Projudi tambem costuma
+    RECRIAR esse iframe uma ou mais vezes durante a abertura (comentario
+    ja existente em varios pontos deste arquivo) - cada recriacao pode
+    invalidar uma referencia que o poll tinha acabado de pegar. Uma folga
+    fixa ANTES de comecar a procurar, dando tempo do primeiro
+    carregamento/recriacao assentar, evita a maior parte dessas voltas.
+
+    Pedido explicito do usuario 2026-08-06 (segunda rodada): 1.5s ja bastava
+    a partir da 2a abertura do dialogo na mesma sessao (~5s de espera total,
+    dentro do esperado), mas a 1a abertura da sessao ainda estourava os 45s
+    completos. Por isso a folga inicial e bem maior (8s) SO na 1a abertura
+    de QUALQUER dialogo no processo (flag compartilhada com _entrar_dialogo,
+    ver _PRIMEIRA_ABERTURA_DIALOGO - o mesmo carregamento frio afeta os dois);
+    da 2a chamada em diante volta pra 1.5s, pra nao deixar o fluxo lento a
+    toa quando o carregamento ja esta com cache quente.
+    """
+    global _PRIMEIRA_ABERTURA_DIALOGO
+    if _PRIMEIRA_ABERTURA_DIALOGO:
+        time.sleep(8)
+        _PRIMEIRA_ABERTURA_DIALOGO = False
+    else:
+        time.sleep(1.5)
+    limite = time.time() + TIMEOUT
+    while time.time() < limite:
+        controle_execucao.verificar_pausa()
+        for frame in reversed(driver.find_elements(By.CSS_SELECTOR, "div.dialog iframe")):
+            try:
+                if not frame.is_displayed():
+                    continue
+                driver.switch_to.frame(frame)
+                elementos = _elementos_por_id_ou_nome(driver, elemento_id)
+                pronto = next((e for e in elementos if e.is_displayed() and e.is_enabled()), None)
+                if pronto is not None:
+                    # Folga curta pra deixar o Projudi terminar qualquer
+                    # inicializacao de JS/CSS restante do dialogo (ex.:
+                    # combos de Pais/UF/Cidade sendo montados) antes do
+                    # chamador comecar a digitar/clicar.
+                    time.sleep(0.8)
+                    return
+                if elementos:
+                    driver.switch_to.parent_frame()
+                    time.sleep(0.4)
+                    continue
+                driver.switch_to.parent_frame()
+            except (StaleElementReferenceException, TimeoutException):
+                try:
+                    driver.switch_to.parent_frame()
+                except Exception:
+                    pass
+        time.sleep(0.4)
+    raise ProjudiParou(f"dialogo atual nao exibiu o campo '{elemento_id}' pronto pra interagir apos {TIMEOUT}s")
+
+
+def _elementos_por_id_ou_nome(driver, chave):
+    """Projudi legado varia entre ``id`` e somente ``name`` nos forms."""
+    return driver.find_elements(
+        By.XPATH,
+        f"//*[@id={chave!r} or @name={chave!r}]",
+    )
+
+
+def _campo(driver, chave):
+    elementos = _elementos_por_id_ou_nome(driver, chave)
+    if not elementos:
+        raise ProjudiParou(f"campo '{chave}' nao encontrado por id nem por name")
+    return next((e for e in elementos if e.is_displayed()), elementos[0])
+
+
+def _botao_pesquisar_endereco(driver):
+    try:
+        return _campo(driver, "vincButton")
+    except ProjudiParou:
+        botoes = driver.find_elements(
+            By.XPATH,
+            "//input[(@type='button' or @type='submit') and normalize-space(@value)='Pesquisar']"
+            " | //button[normalize-space(.)='Pesquisar']",
+        )
+        botao = next((b for b in botoes if b.is_displayed() and b.is_enabled()), None)
+        if botao is None:
+            raise ProjudiParou("botao 'Pesquisar' do formulario de endereco nao encontrado")
+        return botao
+
+
+def _selecionar_resultado_documento_exato(driver, documento, nome_esperado, log=print):
+    esperado = _digitos(documento)
+    candidatos = []
+    for radio in driver.find_elements(By.CSS_SELECTOR, "input[name='codParte']"):
+        linha = radio.find_element(By.XPATH, "ancestor::tr")
+        if esperado and esperado in _digitos(linha.text):
+            candidatos.append((radio, linha.text.strip()))
+    if len(candidatos) != 1:
+        raise ProjudiParou(
+            f"pesquisa de {documento} retornou {len(candidatos)} resultados exatos; nada foi selecionado"
+        )
+    texto_linha = candidatos[0][1]
+    if nome_esperado and _normalizar(nome_esperado) not in _normalizar(texto_linha):
+        _log(log, f"  AVISO: CNPJ exato {documento}, mas razao social do Projudi diverge da minuta: '{texto_linha}'.")
+    candidatos[0][0].click()
+    driver.find_element(By.ID, "selectButton").click()
+    # O Projudi substitui o elemento iframe inteiro entre a lista, a
+    # confirmacao e os enderecos. Permanecer no browsing context antigo
+    # faz o Selenium esperar ate timeout apesar da nova tela ja estar
+    # visivel. Volta ao pai e localiza o iframe que existe AGORA.
+    driver.switch_to.parent_frame()
+    _entrar_dialogo(driver)
+    # TIMEOUT*2 de proposito (nao so TIMEOUT) - confirmado ao vivo em
+    # 2026-08-06 (Rafaele, autor, PRIMEIRA parte processada na sessao): esta
+    # espera especifica (conteudo da tela apos _entrar_dialogo, nao a
+    # entrada no iframe em si - essa ja tem sua propria paciencia) estourou
+    # os 45s inteiros repetidas vezes so na primeira parte da sessao, mesmo
+    # com as folgas ja aplicadas em _entrar_dialogo/_entrar_dialogo_com_elemento.
+    # So chamada 1x por parte (nunca em loop apertado), entao um teto maior
+    # aqui nao atrasa o caminho feliz (que resolve em 1-2s) - so ajuda
+    # exatamente o caso lento que estava travando.
+    estado = WebDriverWait(driver, TIMEOUT * 2).until(
+        lambda d: next(
+            (
+                nome for nome in ("confirmacao", "enderecos")
+                if (
+                    nome == "confirmacao"
+                    and "CONFIRMACAO DA PARTE" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+                ) or (
+                    nome == "enderecos"
+                    and "ENDERECOS" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+                )
+            ),
+            False,
+        )
+    )
+    corpo = driver.find_element(By.TAG_NAME, "body").text
+    if esperado not in _digitos(corpo):
+        raise ProjudiParou(f"tela de confirmacao mudou a identidade de {documento}")
+    if estado == "confirmacao":
+        driver.find_element(By.ID, "selectButton").click()
+        driver.switch_to.parent_frame()
+        _entrar_dialogo(driver, "enderecoSelecao")
+        WebDriverWait(driver, TIMEOUT * 2).until(
+            lambda d: "ENDERECOS" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+        )
+
+
+def _cadastrar_pessoa_juridica_nova(driver, cnpj, dados_reu, log=print):
+    """Cadastra PJ ausente e seu endereco, mantendo CNPJ como trava."""
+    razao = dados_reu.get("razao_social")
+    if not razao:
+        raise ProjudiParou(f"razao social de {cnpj} ausente na minuta")
+    driver.find_element(By.ID, "addButton").click()
+    driver.switch_to.parent_frame()
+    _entrar_dialogo_com_elemento(driver, "tipoParte2")
+    pj = driver.find_element(By.ID, "tipoParte2")
+    if not pj.is_selected():
+        pj.click()
+        WebDriverWait(driver, TIMEOUT).until(
+            EC.presence_of_element_located((By.ID, "nomeFantasia"))
+        )
+    _preencher_input(driver, "nome", razao)
+    _preencher_input(driver, "cpfCnpj", _digitos(cnpj))
+    pais = Select(driver.find_element(By.ID, "idPais")).first_selected_option.text.strip()
+    if _normalizar(pais) != "BRASIL":
+        _selecionar_texto_exato(driver.find_element(By.ID, "idPais"), "Brasil", "Nacionalidade da PJ")
+    if _digitos(driver.find_element(By.ID, "cpfCnpj").get_attribute("value")) != _digitos(cnpj):
+        raise ProjudiParou(f"CNPJ mudou antes de salvar a nova PJ {razao}")
+    driver.find_element(By.ID, "saveButton").click()
+    driver.switch_to.parent_frame()
+
+    # Aguarda e entra especificamente na confirmacao nova, nao no iframe
+    # antigo do formulario de cadastro.
+    limite = time.time() + TIMEOUT
+    confirmado = False
+    while time.time() < limite and not confirmado:
+        controle_execucao.verificar_pausa()
+        for frame in reversed(driver.find_elements(By.CSS_SELECTOR, "div.dialog iframe")):
+            try:
+                if not frame.is_displayed():
+                    continue
+                driver.switch_to.frame(frame)
+                corpo = driver.find_element(By.TAG_NAME, "body").text
+                if "CONFIRMACAO DA PARTE" in _normalizar(corpo) and _digitos(cnpj) in _digitos(corpo):
+                    confirmado = True
+                    break
+                driver.switch_to.parent_frame()
+            except StaleElementReferenceException:
+                try:
+                    driver.switch_to.parent_frame()
+                except Exception:
+                    pass
+        if not confirmado:
+            time.sleep(0.4)
+    if not confirmado:
+        raise ProjudiParou(f"Projudi nao confirmou o cadastro da nova PJ {razao} ({cnpj})")
+    driver.find_element(By.ID, "selectButton").click()
+    driver.switch_to.parent_frame()
+    _entrar_dialogo(driver, "enderecoSelecao")
+    corpo = driver.find_element(By.TAG_NAME, "body").text
+    if _digitos(cnpj) not in _digitos(corpo):
+        raise ProjudiParou(f"CNPJ mudou ao abrir enderecos da nova PJ {razao}")
+    _selecionar_ou_criar_endereco(driver, dados_reu, log)
+    _log(log, f"  OK: nova pessoa juridica '{razao}' ({cnpj}) cadastrada com dados da minuta.")
+
+
+def _radios_endereco(driver):
+    """Retorna somente rádios pertencentes às linhas da tabela de endereços."""
+    radios = []
+    for radio in driver.find_elements(
+        By.CSS_SELECTOR,
+        "table input[type='radio'][name='idSelEndereco'], "
+        "table input[type='radio'][name='rdButton']",
+    ):
+        try:
+            if radio.is_displayed():
+                radios.append(radio)
+        except StaleElementReferenceException:
+            pass
+    return radios
+
+
+def _confirmar_selecao_endereco(driver):
+    botoes = driver.find_elements(By.ID, "selectButton")
+    if not botoes:
+        botoes = driver.find_elements(
+            By.XPATH,
+            "//input[@type='submit' or @type='button'][contains(@value,'Confirmar Seleção') or contains(@value,'Confirmar Selecao')]"
+            " | //button[contains(normalize-space(.),'Confirmar Seleção') or contains(normalize-space(.),'Confirmar Selecao')]",
+        )
+    botao = next((b for b in botoes if b.is_displayed() and b.is_enabled()), None)
+    if botao is None:
+        raise ProjudiParou("botao 'Confirmar Selecao' nao encontrado na tela de enderecos")
+    botao.click()
+
+
+def _nucleo_logradouro(valor):
+    return re.sub(
+        r"^(RUA|R\.?|AVENIDA|AV\.?|ALAMEDA|RODOVIA|ROD\.?|PRACA|TRAVESSA|TV\.?)\s+",
+        "",
+        _normalizar(valor),
+    ).strip()
+
+
+def _candidatos_endereco_exato(driver, dados_endereco):
+    cep = _digitos(dados_endereco.get("cep"))
+    numero = _digitos(dados_endereco.get("numero_endereco"))
+    logradouro = _normalizar(dados_endereco.get("logradouro"))
+    cidade = _normalizar(dados_endereco.get("cidade"))
+    candidatos = []
+    for radio in _radios_endereco(driver):
+        linha = radio.find_element(By.XPATH, "ancestor::tr").text.strip()
+        if not cep:
+            # Caso confirmado da matriz ON-LINE GAMES: a minuta informa
+            # somente Campinas/SP e separa expressamente a filial (outro
+            # CNPJ). Aceita apenas UM endereco, marcado Principal=Sim, na
+            # mesma cidade/UF. Nunca usa esta regra quando ha CEP completo.
+            uf = _normalizar(dados_endereco.get("uf"))
+            norm_linha = _normalizar(linha)
+            if (
+                cidade and uf
+                and cidade in norm_linha
+                and re.search(rf"{re.escape(cidade)}\s*/\s*{re.escape(uf)}", norm_linha)
+                and norm_linha.startswith("SIM ")
+            ):
+                candidatos.append((radio, linha))
+            continue
+        if cep not in _digitos(linha):
+            continue
+        if numero and not re.search(rf"(?<!\d){re.escape(numero)}(?!\d)", _digitos_com_separadores(linha)):
+            continue
+        if cidade and cidade not in _normalizar(linha):
+            continue
+        # Alguns cadastros suprimem apenas o prefixo do logradouro (a
+        # minuta diz "Rua Júlia Wanderley" e o Projudi mostra "Júlia
+        # Wanderley"). CEP + numero + cidade continuam sendo uma chave
+        # suficientemente estrita; compara o nucleo do nome para evitar
+        # rejeitar essa variacao meramente editorial.
+        nucleo_logradouro = _nucleo_logradouro(logradouro)
+        if nucleo_logradouro and nucleo_logradouro not in _normalizar(linha):
+            continue
+        candidatos.append((radio, linha))
+    return candidatos
+
+
+def _candidatos_endereco_por_logradouro(driver, dados_endereco):
+    """Compara a rua da minuta; número/CEP apenas desempatarão ruas repetidas."""
+    nucleo = _nucleo_logradouro(dados_endereco.get("logradouro"))
+    if not nucleo:
+        return []
+    candidatos = []
+    for radio in _radios_endereco(driver):
+        linha = radio.find_element(By.XPATH, "ancestor::tr").text.strip()
+        if nucleo in _normalizar(linha):
+            candidatos.append((radio, linha))
+
+    if len(candidatos) <= 1:
+        return candidatos
+
+    numero = _digitos(dados_endereco.get("numero_endereco"))
+    if numero:
+        por_numero = [
+            item for item in candidatos
+            if re.search(
+                rf"(?<!\d){re.escape(numero)}(?!\d)",
+                _digitos_com_separadores(item[1]),
+            )
+        ]
+        if por_numero:
+            candidatos = por_numero
+
+    cep = _digitos(dados_endereco.get("cep"))
+    if len(candidatos) > 1 and cep:
+        por_cep = [item for item in candidatos if cep in _digitos(item[1])]
+        if por_cep:
+            candidatos = por_cep
+    return candidatos
+
+
+def _selecionar_endereco_exato(driver, dados_endereco, log=print):
+    WebDriverWait(driver, TIMEOUT).until(
+        lambda d: "ENDERECOS" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+        or "enderecoSelecao" in (d.execute_script("return location.href") or "")
+    )
+    radios = _radios_endereco(driver)
+    if not radios:
+        # Pedido explicito do usuario 2026-08-05 (FIVE-TECH GAMES LTDA,
+        # TJPR/Rafaele): quando a parte NAO tem nenhum endereco cadastrado
+        # (tabela com "0 registro(s) encontrado(s)"), clicar 'Confirmar
+        # Selecao' sem nada selecionado as vezes so reexibe a MESMA lista
+        # vazia com o erro "Endereco e uma informacao obrigatoria!" (em vez
+        # de abrir o cadastro automaticamente, como acontecia antes com
+        # outras empresas) - _entrar_dialogo_com_elemento ficaria esperando
+        # o campo de CEP aparecer ate estourar o timeout. Ir direto no
+        # 'Novo Endereco' (editButton, mesmo botao/fluxo de
+        # _criar_endereco_da_minuta) e deterministico e evita essa
+        # ambiguidade por completo.
+        _log(log, "  AVISO: tabela de enderecos vazia (nenhum endereco cadastrado pra esta parte) - clicando 'Novo Endereco' direto.")
+        return _criar_endereco_da_minuta(driver, dados_endereco, log)
+    if len(radios) == 1 and radios[0].is_selected():
+        linha = radios[0].find_element(By.XPATH, "ancestor::tr").text.strip()
+        _log(log, f"  OK: unico endereco ja estava marcado: {linha}.")
+        _confirmar_selecao_endereco(driver)
+        return
+
+    candidatos = _candidatos_endereco_exato(driver, dados_endereco)
+    if len(candidatos) != 1:
+        # O cadastro da empresa pode ter CEP/complemento atualizado, mas
+        # a rua informada na minuta continua sendo a chave solicitada pelo
+        # usuário. Se a rua se repetir, número e CEP servem de desempate.
+        candidatos = _candidatos_endereco_por_logradouro(driver, dados_endereco)
+    if len(candidatos) != 1:
+        raise ProjudiParou(
+            f"logradouro da minuta '{dados_endereco.get('logradouro')}' nao foi encontrado de forma unica; "
+            "nenhum endereco principal/arbitrario foi escolhido"
+        )
+    if not candidatos[0][0].is_selected():
+        candidatos[0][0].click()
+    _log(log, f"  OK: endereco coincidente selecionado: {candidatos[0][1]}.")
+    _confirmar_selecao_endereco(driver)
+
+
+def _preencher_input(driver, campo_id, valor):
+    campo = _campo(driver, campo_id)
+    campo.clear()
+    if valor is not None:
+        campo.send_keys(str(valor))
+
+
+def _preencher_campos_endereco_da_minuta(driver, dados_endereco):
+    """Repõe os campos do endereço após a consulta de CEP/AJAX.
+
+    O Projudi pode recriar ou limpar controles quando a pesquisa do CEP
+    termina. Por isso os dados da minuta são aplicados *depois* da
+    pesquisa e novamente quando a validação do próprio site mantiver a
+    DIV aberta. CEP e número são enviados sem máscara.
+    """
+    cep = _digitos(dados_endereco.get("cep"))
+    numero_informado = str(dados_endereco.get("numero_endereco") or "").strip()
+    numero = _digitos(numero_informado) or "S/N"
+
+    _preencher_input(driver, "enderecoForm.logradouro", dados_endereco.get("logradouro") or "")
+    _preencher_input(driver, "enderecoForm.logradouroNumero", numero)
+    _preencher_input(
+        driver,
+        "enderecoForm.logradouroComplemento",
+        dados_endereco.get("complemento") or "",
+    )
+    _preencher_input(driver, "enderecoForm.bairro", dados_endereco.get("bairro") or "")
+
+    # O CEP de confirmação também deve permanecer sem pontuação. Alguns
+    # formulários o deixam editável; outros o tornam readonly.
+    campos_cep = _elementos_por_id_ou_nome(driver, "enderecoForm.cep")
+    if campos_cep and campos_cep[0].is_enabled() and not campos_cep[0].get_attribute("readonly"):
+        _preencher_input(driver, "enderecoForm.cep", cep)
+
+    preenchidos = {
+        "logradouro": _campo(driver, "enderecoForm.logradouro").get_attribute("value").strip(),
+        "numero": _campo(driver, "enderecoForm.logradouroNumero").get_attribute("value").strip(),
+        "bairro": _campo(driver, "enderecoForm.bairro").get_attribute("value").strip(),
+    }
+    faltantes = [nome for nome, valor in preenchidos.items() if not valor]
+    if faltantes:
+        raise ProjudiParou(
+            "campos obrigatorios do endereco continuaram vazios apos preencher pela minuta: "
+            + ", ".join(faltantes)
+        )
+
+    return numero
+
+
+def _validar_dados_para_novo_endereco(dados_endereco):
+    obrigatorios = ("cep", "logradouro", "bairro", "cidade", "uf")
+    faltantes = [k for k in obrigatorios if not dados_endereco.get(k)]
+    if faltantes:
+        raise ProjudiParou(
+            f"nao posso criar endereco: minuta nao forneceu {', '.join(faltantes)}"
+        )
+
+
+def _ir_para_proxima_pagina_enderecos(driver, pagina_atual):
+    """Clica no link numerado (pagina_atual + 1) da lista de enderecos, se existir. Retorna True se avancou."""
+    proxima = pagina_atual + 1
+    links = driver.find_elements(By.XPATH, f"//a[normalize-space(text())='{proxima}']")
+    link = next((a for a in links if a.is_displayed()), None)
+    if link is None:
+        return False
+    link.click()
+    time.sleep(0.8)
+    return True
+
+
+def _procurar_endereco_em_todas_paginas(driver, dados_endereco, log=print, max_paginas=6):
+    """
+    Percorre a lista de enderecos (com paginacao, ate max_paginas) procurando
+    o endereco exato da minuta - o Projudi as vezes lista o mesmo endereco
+    numa pagina alem da primeira (confirmado ao vivo em 2026-08-05, empresa
+    OMS TECNOLOGIA LTDA: 8 enderecos cadastrados, 5 por pagina, o endereco
+    exato da minuta - Rua Frei Caneca, 179, Consolacao, SP - so aparecia na
+    pagina 2 de 2). Sem isso, o codigo concluiria "nao encontrado" e criaria
+    um endereco duplicado a toa via 'Novo Endereco'.
+
+    Retorna o candidato (radio, linha) encontrado, ou None se nao achar em
+    nenhuma pagina.
+    """
+    pagina = 1
+    while pagina <= max_paginas:
+        candidatos = _candidatos_endereco_exato(driver, dados_endereco)
+        if len(candidatos) != 1:
+            candidatos = _candidatos_endereco_por_logradouro(driver, dados_endereco)
+        if len(candidatos) == 1:
+            _log(log, f"  OK: endereco da minuta encontrado na pagina {pagina} da lista: {candidatos[0][1]}.")
+            return candidatos[0]
+        if not _ir_para_proxima_pagina_enderecos(driver, pagina):
+            break
+        pagina += 1
+    return None
+
+
+def _resolver_endereco_similar_inativo(driver, dados_endereco, log=print):
+    """
+    Trata o erro 'Operacao nao permitida: ja existe um endereco similar' -
+    pedido explicito do usuario 2026-08-05, reproduzido e mapeado ao vivo
+    (empresa OMS TECNOLOGIA LTDA, TJPR/Rafaele Cristina Rodrigues Piloto).
+
+    Antes disso o codigo so parava (ProjudiParou) e exigia intervencao
+    manual. Fluxo confirmado ao vivo:
+      1. Nesta mesma tela de erro ('Endereco - <nome>'), o botao
+         'selectButton' esta rotulado 'Lista de Enderecos' - clicar leva
+         para a listagem geral de enderecos da parte (form
+         enderecoSelecaoForm, radios name='idSelEndereco', mesma estrutura
+         de _radios_endereco/_candidatos_endereco_*).
+      2. Procurar o endereco exato da minuta em TODAS as paginas da lista
+         (ver _procurar_endereco_em_todas_paginas).
+      3. Se achar: selecionar o radio e clicar 'selectButton' de novo (o
+         MESMO id, mas agora rotulado 'Confirmar Selecao' - via
+         _confirmar_selecao_endereco).
+      4. Se nao achar em nenhuma pagina: clicar 'editButton' (rotulado
+         'Novo Endereco') e cadastrar do zero com os dados da minuta
+         (mesma logica de _preencher_formulario_endereco_aberto).
+    """
+    _log(log, "  AVISO: Projudi acusou endereco similar/inativo - indo para a lista de enderecos da parte.")
+    _campo(driver, "selectButton").click()
+    WebDriverWait(driver, TIMEOUT).until(
+        lambda d: "ENDERECOS" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+    )
+    encontrado = _procurar_endereco_em_todas_paginas(driver, dados_endereco, log)
+    if encontrado:
+        radio, linha = encontrado
+        if not radio.is_selected():
+            radio.click()
+        _log(log, f"  OK: endereco coincidente selecionado na lista geral: {linha}.")
+        _confirmar_selecao_endereco(driver)
+        return
+    _log(
+        log,
+        "  AVISO: endereco da minuta nao apareceu em nenhuma pagina da lista geral; "
+        "cadastrando um novo endereco com os dados da minuta.",
+    )
+    _campo(driver, "editButton").click()
+    driver.switch_to.parent_frame()
+    _entrar_dialogo_com_elemento(driver, "enderecoForm.filtroCep")
+    _preencher_formulario_endereco_aberto(driver, dados_endereco, log)
+
+
+def _preencher_formulario_endereco_aberto(driver, dados_endereco, log=print):
+    """Preenche e salva a DIV de endereco na qual o driver ja se encontra."""
+    _validar_dados_para_novo_endereco(dados_endereco)
+    cep_original = _digitos(dados_endereco["cep"])
+    tentativas_cep = [cep_original]
+    if len(cep_original) == 8 and not cep_original.endswith("000"):
+        tentativas_cep.append(cep_original[:5] + "000")
+    encontrado = False
+    for indice, cep in enumerate(tentativas_cep, 1):
+        _preencher_input(driver, "enderecoForm.filtroCep", cep)
+        digitado = _digitos(_campo(driver, "enderecoForm.filtroCep").get_attribute("value"))
+        if digitado != cep:
+            raise ProjudiParou(
+                f"CEP digitado no formulario mudou: esperado {cep}, encontrado {digitado}"
+            )
+        _log(log, f"  OK: CEP {cep} digitado sem mascara no formulario 'Endereco -'.")
+        _botao_pesquisar_endereco(driver).click()
+        _log(log, "  OK: botao 'Pesquisar' do endereco clicado; aguardando retorno do Projudi.")
+        try:
+            WebDriverWait(driver, 15).until(
+                lambda d: _digitos(_campo(d, "enderecoForm.cep").get_attribute("value"))
+                or "NAO ENCONTRADO" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+            )
+        except TimeoutException:
+            pass
+        valor_cep = _digitos(_campo(driver, "enderecoForm.cep").get_attribute("value"))
+        if valor_cep:
+            encontrado = True
+            if indice == 2:
+                _log(log, f"  AVISO: CEP {cep_original} nao resolvido; aplicado fallback {cep}.")
+            break
+    if not encontrado:
+        raise ProjudiParou(
+            f"Projudi nao encontrou o CEP {dados_endereco['cep']} nem o fallback final 000"
+        )
+
+    numero = _preencher_campos_endereco_da_minuta(driver, dados_endereco)
+    # A busca do CEP deve confirmar UF/cidade. Se divergir, nao sobrescreve
+    # combos silenciosamente nem salva em municipio errado.
+    uf_tela = Select(_campo(driver, "enderecoForm.estado")).first_selected_option.text.strip()
+    cidade_tela = Select(_campo(driver, "enderecoForm.codCidade")).first_selected_option.text.strip()
+    if _normalizar(uf_tela) != _normalizar(dados_endereco["uf"]) or _normalizar(cidade_tela) != _normalizar(dados_endereco["cidade"]):
+        raise ProjudiParou(
+            f"CEP resolveu para {cidade_tela}/{uf_tela}, mas a minuta informa "
+            f"{dados_endereco['cidade']}/{dados_endereco['uf']}"
+        )
+    _campo(driver, "saveButton").click()
+    driver.switch_to.parent_frame()
+    limite = time.time() + TIMEOUT
+    correcoes_validacao = 0
+    while time.time() < limite:
+        controle_execucao.verificar_pausa()
+        frames = []
+        for frame in driver.find_elements(By.CSS_SELECTOR, "div.dialog iframe"):
+            try:
+                if frame.is_displayed():
+                    frames.append(frame)
+            except StaleElementReferenceException:
+                pass
+        if not frames:
+            # Fluxo confirmado ao vivo com FIVE-TECH: endereco novo salvo e
+            # o dialogo fecha diretamente, voltando a ficha da parte.
+            _log(log, "  OK: novo endereco salvo; dialogo fechado pelo Projudi.")
+            return
+        frame = frames[-1]
+        try:
+            driver.switch_to.frame(frame)
+            corpo = driver.find_element(By.TAG_NAME, "body").text
+            norm = _normalizar(corpo)
+            if "JA EXISTE UM ENDERECO SIMILAR" in norm or "ENDERECO SIMILAR" in norm:
+                _resolver_endereco_similar_inativo(driver, dados_endereco, log)
+                return
+            if _elementos_por_id_ou_nome(driver, "enderecoForm.filtroCep") and (
+                "ALGUNS ERROS FORAM ENCONTRADOS" in norm
+                or "INFORMACAO OBRIGATORIA" in norm
+                or "INFORMACOES OBRIGATORIAS" in norm
+            ):
+                correcoes_validacao += 1
+                if correcoes_validacao > TENTATIVAS:
+                    raise ProjudiParou(
+                        "o Projudi continuou rejeitando os campos obrigatorios do endereco "
+                        f"apos {TENTATIVAS} correcoes com os dados da minuta"
+                    )
+                _log(
+                    log,
+                    "  AVISO: validacao do endereco manteve a DIV aberta; "
+                    f"repondo CEP/logradouro/numero/complemento/bairro da minuta "
+                    f"(tentativa {correcoes_validacao}/{TENTATIVAS}).",
+                )
+                try:
+                    _preencher_input(driver, "enderecoForm.filtroCep", cep_original)
+                    _preencher_campos_endereco_da_minuta(driver, dados_endereco)
+                    _campo(driver, "saveButton").click()
+                except (InvalidElementStateException, ElementNotInteractableException):
+                    # CONDICAO DE CORRIDA confirmada ao vivo em 2026-08-05
+                    # (Rafaele Cristina Rodrigues Piloto, TJPR): o aviso de
+                    # erro lido acima pode ser uma leitura ja desatualizada -
+                    # entre o find_element(body).text e esta tentativa de
+                    # correcao, o Projudi (assincrono) pode ter fechado a DIV
+                    # sozinho porque o endereco JA tinha sido salvo com
+                    # sucesso. Tentar escrever num campo que sumiu/ficou
+                    # nao-editavel derruba o cliente inteiro sem necessidade -
+                    # em vez de propagar, volta pro frame pai e deixa a
+                    # PROXIMA iteracao do loop reler o estado real (frames
+                    # vazios = sucesso, "ENDERECOS" = selecao, etc.).
+                    _log(
+                        log,
+                        "  AVISO: o formulario de endereco mudou de estado sozinho durante a "
+                        "correcao (provavelmente o Projudi ja tinha salvo apesar do aviso de "
+                        "erro); relendo a tela antes de decidir.",
+                    )
+                driver.switch_to.parent_frame()
+                time.sleep(0.75)
+                continue
+            if "ENDERECOS" in norm and not _elementos_por_id_ou_nome(driver, "enderecoForm.filtroCep"):
+                _selecionar_endereco_exato(driver, dados_endereco, log)
+                return
+            driver.switch_to.parent_frame()
+        except StaleElementReferenceException:
+            try:
+                driver.switch_to.parent_frame()
+            except Exception:
+                pass
+        time.sleep(0.5)
+    raise ProjudiParou("Projudi nao confirmou o salvamento do novo endereco")
+
+
+def _criar_endereco_da_minuta(driver, dados_endereco, log=print):
+    """Abre a DIV de novo endereco e a preenche somente com a minuta."""
+    _validar_dados_para_novo_endereco(dados_endereco)
+    _campo(driver, "editButton").click()
+    driver.switch_to.parent_frame()
+    _entrar_dialogo_com_elemento(driver, "enderecoForm.filtroCep")
+    return _preencher_formulario_endereco_aberto(driver, dados_endereco, log)
+
+
+def _selecionar_ou_criar_endereco(driver, dados_endereco, log=print):
+    try:
+        return _selecionar_endereco_exato(driver, dados_endereco, log)
+    except ProjudiParou as exc:
+        if "nao foi encontrado de forma unica" not in str(exc):
+            raise
+        _log(log, "  AVISO: endereco exato nao esta ativo na lista; tentando cadastra-lo com os dados da minuta.")
+        return _criar_endereco_da_minuta(driver, dados_endereco, log)
+
+
+def _digitos_com_separadores(valor):
+    # Preserva espacos como limites para conferir o numero do imovel sem
+    # confundi-lo com um trecho do CEP.
+    return re.sub(r"[^0-9]+", " ", str(valor or ""))
+
+
+def adicionar_reu(driver, cnpj, dados_reu, log=print):
+    """Inclui um reu existente ou cadastra PJ nova, sempre pelo CNPJ."""
+    etapa = detectar_etapa(driver)
+    if etapa != "partes":
+        raise ProjudiParou(f"esperava Partes, mas a tela atual e '{etapa}'")
+    if parte_ja_incluida(driver, cnpj):
+        _log(log, f"  OK: reu {cnpj} ja consta na lista; nao vou duplicar.")
+        return True
+    entrar_conteudo(driver)
+    driver.find_element(By.ID, "addButton").click()
+    _esperar_etapa(driver, "cadastro_parte")
+    entrar_conteudo(driver)
+    _selecionar_texto_exato(driver.find_element(By.ID, "tipoParte"), "Réu (Polo Passivo)", "Tipo da Parte")
+    driver.find_element(By.XPATH, "//a[@title='Seleção de Parte']").click()
+    _entrar_dialogo(driver)
+    # Pessoa Fisica/Juridica e a opcao id=0. Nao selecionar por indice:
+    # id=1 e Orgao Publico e esconde o campo de CNPJ.
+    pf_pj = driver.find_element(By.ID, "filtroIdTipoParte0")
+    if not pf_pj.is_selected():
+        pf_pj.click()
+    campo = WebDriverWait(driver, TIMEOUT).until(
+        lambda d: next((e for e in d.find_elements(By.ID, "filtroCpfCnpj") if e.is_displayed()), False)
+    )
+    campo.clear()
+    campo.send_keys(_digitos(cnpj))
+    driver.find_element(By.ID, "searchButton").click()
+    WebDriverWait(driver, TIMEOUT).until(
+        lambda d: _digitos(cnpj) in _digitos(d.find_element(By.TAG_NAME, "body").text)
+        or "NENHUM" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+    )
+    exatos = []
+    for radio in driver.find_elements(By.CSS_SELECTOR, "input[name='codParte']"):
+        if _digitos(cnpj) in _digitos(radio.find_element(By.XPATH, "ancestor::tr").text):
+            exatos.append(radio)
+    if not exatos:
+        _log(log, f"  AVISO: CNPJ {cnpj} nao existe no Projudi; cadastrando a PJ com os dados da minuta.")
+        _cadastrar_pessoa_juridica_nova(driver, cnpj, dados_reu, log)
+    else:
+        _selecionar_resultado_documento_exato(
+            driver, cnpj, dados_reu.get("razao_social"), log
+        )
+        # A confirmacao navega o mesmo iframe para a selecao de endereco.
+        _selecionar_ou_criar_endereco(driver, dados_reu, log)
+    # Fechar o dialogo tambem recarrega userMainFrame. Reentrar pela raiz
+    # evita usar botoes/inputs obsoletos do documento anterior.
+    entrar_conteudo(driver)
+    WebDriverWait(driver, TIMEOUT).until(
+        lambda d: _digitos(d.find_element(By.ID, "codParte").get_attribute("value"))
+        and d.find_element(By.ID, "codParte").get_attribute("value") != "-1"
+    )
+    nome_tela = driver.find_element(By.ID, "nomeParte").get_attribute("value")
+    if not nome_tela:
+        raise ProjudiParou(f"Projudi perdeu a parte {cnpj} antes de Salvar")
+    driver.find_element(By.ID, "nextButton").click()
+    _esperar_etapa(driver, "partes")
+    if not parte_ja_incluida(driver, cnpj):
+        raise ProjudiParou(f"Projudi nao confirmou o reu {cnpj} apos Salvar")
+    _log(log, f"  OK: reu {nome_tela} ({cnpj}) salvo e validado na lista.")
+    return True
+
+
+def _dados_endereco_autor(dados):
+    return {
+        "cep": dados.get("cep_autor"),
+        "numero_endereco": dados.get("numero_endereco_autor"),
+        "logradouro": dados.get("logradouro"),
+        "complemento": dados.get("complemento_endereco_autor"),
+        "bairro": dados.get("bairro"),
+        "cidade": dados.get("cidade"),
+        "uf": dados.get("uf"),
+    }
+
+
+def _normalizar_razao_social_flexivel(texto):
+    """
+    Normalizacao TOLERANTE de razao social, usada so como FALLBACK em
+    _parte_em_andamento quando a comparacao exata (_normalizar) nao bate -
+    confirmado ao vivo em 2026-08-06 (reu ON-LINE GAMES DIVERSOES E
+    ENTRETENIMENTO LTDA / CNPJ 40.061.393/0001-68): o nome que a minuta usa
+    ('ON-LINE ... ENTRETENIMENTO') diverge do nome oficial que o Projudi
+    mostra na ficha ja aberta ('ONLINE ... ENTRETENIMENTOS' - sem hifen, com
+    'S' no final) o suficiente pra travar a retomada num loop sem nunca
+    reconectar a ficha ao CNPJ certo. Remove hifen (nunca vira espaco -
+    'ON-LINE' precisa colar em 'ONLINE', nao virar 'ON LINE') e remove um
+    'S' final de cada palavra (singular/plural) antes de comparar. So serve
+    de fallback - a comparacao exata continua sendo tentada primeiro, e so
+    aceita o resultado se render EXATAMENTE UM candidato (nunca adivinha
+    entre 2+, mesma regra de identidade por CNPJ exato de sempre).
+    """
+    base = _normalizar(texto).replace("-", "")
+    base = re.sub(r"\s+", " ", base).strip()
+    palavras = [p[:-1] if len(p) > 3 and p.endswith("S") else p for p in base.split(" ")]
+    return " ".join(palavras)
+
+
+def _parte_em_andamento(driver, dados):
+    """Identifica a ficha aberta sem inferir o reu pela ordem da fila."""
+    entrar_conteudo(driver)
+    tipo = _normalizar(Select(driver.find_element(By.ID, "tipoParte")).first_selected_option.text)
+    nome = driver.find_element(By.ID, "nomeParte").get_attribute("value").strip()
+    if "AUTOR" in tipo:
+        documento = dados.get("cpf_autor")
+        if not documento:
+            raise ProjudiParou("Cadastro de Parte e do autor, mas o CPF nao consta na minuta")
+        return documento, _dados_endereco_autor(dados), nome, "autor"
+
+    if "REU" in tipo:
+        todos_reus = (dados.get("dados_reus") or {}).items()
+        candidatos = [
+            (cnpj, dados_reu) for cnpj, dados_reu in todos_reus
+            if nome and _normalizar(dados_reu.get("razao_social") or "") == _normalizar(nome)
+        ]
+        if len(candidatos) != 1:
+            # Fallback tolerante a hifen/pontuacao/singular-plural - ver
+            # _normalizar_razao_social_flexivel. So usado quando a
+            # comparacao exata nao rendeu candidato unico.
+            candidatos = [
+                (cnpj, dados_reu) for cnpj, dados_reu in todos_reus
+                if nome and _normalizar_razao_social_flexivel(dados_reu.get("razao_social") or "")
+                == _normalizar_razao_social_flexivel(nome)
+            ]
+        if len(candidatos) != 1:
+            raise ProjudiParou(
+                f"nao consegui vincular com seguranca a ficha aberta '{nome}' a um unico CNPJ da minuta"
+            )
+        return candidatos[0][0], candidatos[0][1], nome, "reu"
+
+    raise ProjudiParou(f"tipo da parte aberta nao reconhecido: '{tipo}'")
+
+
+def _salvar_parte_em_andamento(driver, documento, nome, papel, log=print):
+    """Salva a ficha aberta e confirma a identidade na tabela da etapa 4."""
+    entrar_conteudo(driver)
+    codigos = driver.find_elements(By.ID, "codParte")
+    codigo = codigos[0].get_attribute("value").strip() if codigos else ""
+    if not codigo or codigo == "-1" or not _digitos(codigo):
+        raise ProjudiParou(f"a ficha do {papel} '{nome}' ainda nao possui uma parte selecionada")
+    nome_atual = driver.find_element(By.ID, "nomeParte").get_attribute("value").strip()
+    if not nome_atual or (nome and _normalizar(nome_atual) != _normalizar(nome)):
+        raise ProjudiParou(
+            f"identidade da ficha mudou antes de salvar: esperado '{nome}', encontrado '{nome_atual}'"
+        )
+    driver.find_element(By.ID, "nextButton").click()
+    _esperar_etapa(driver, "partes")
+    if not parte_ja_incluida(driver, documento):
+        raise ProjudiParou(f"Projudi nao confirmou o {papel} {documento} apos Salvar")
+    _log(log, f"  OK: {papel} {nome_atual} ({documento}) salvo e validado na lista.")
+    return True
+
+
+def _retomar_endereco_da_parte_atual(driver, dados, etapa, log=print):
+    """Retoma uma seleção/cadastro de endereço que já está aberto na DIV."""
+    documento, endereco, nome, papel = _parte_em_andamento(driver, dados)
+    entrar_conteudo(driver)
+    if etapa == "cadastro_endereco":
+        _entrar_dialogo_com_elemento(driver, "enderecoForm.filtroCep")
+        _log(log, f"  PROJUDI: retomando o formulario de endereco aberto para {papel} '{nome}'.")
+        _preencher_formulario_endereco_aberto(driver, endereco, log)
+    elif etapa == "selecao_endereco":
+        _entrar_dialogo(driver, "enderecoSelecao")
+        _log(log, f"  PROJUDI: retomando a selecao de endereco aberta para {papel} '{nome}'.")
+        _selecionar_ou_criar_endereco(driver, endereco, log)
+    else:
+        raise ProjudiParou(f"retomada de endereco recebeu etapa inesperada '{etapa}'")
+    return _salvar_parte_em_andamento(driver, documento, nome, papel, log)
+
+
+def adicionar_autor_existente(driver, dados, log=print):
+    """Inclui o autor já cadastrado, sempre travado pelo CPF exato."""
+    cpf = dados.get("cpf_autor")
+    if not cpf:
+        raise ProjudiParou("CPF do autor ausente na minuta")
+    if detectar_etapa(driver) != "partes":
+        raise ProjudiParou("autor só pode ser incluído na etapa 4 - Partes")
+    if parte_ja_incluida(driver, cpf):
+        _log(log, f"  OK: autor {cpf} ja consta na lista; nao vou duplicar.")
+        return True
+
+    entrar_conteudo(driver)
+    driver.find_element(By.ID, "addButton").click()
+    _esperar_etapa(driver, "cadastro_parte")
+    entrar_conteudo(driver)
+    _selecionar_texto_exato(
+        driver.find_element(By.ID, "tipoParte"), "Autor (Polo Ativo)", "Tipo da Parte"
+    )
+    driver.find_element(By.XPATH, "//a[@title='Seleção de Parte']").click()
+    _entrar_dialogo(driver)
+    pf_pj = driver.find_element(By.ID, "filtroIdTipoParte0")
+    if not pf_pj.is_selected():
+        pf_pj.click()
+    campo = WebDriverWait(driver, TIMEOUT).until(
+        lambda d: next((e for e in d.find_elements(By.ID, "filtroCpfCnpj") if e.is_displayed()), False)
+    )
+    campo.clear()
+    campo.send_keys(_digitos(cpf))
+    driver.find_element(By.ID, "searchButton").click()
+    WebDriverWait(driver, TIMEOUT).until(
+        lambda d: _digitos(cpf) in _digitos(d.find_element(By.TAG_NAME, "body").text)
+        or "NENHUM" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+    )
+    if not any(
+        _digitos(cpf) in _digitos(r.find_element(By.XPATH, "ancestor::tr").text)
+        for r in driver.find_elements(By.CSS_SELECTOR, "input[name='codParte']")
+    ):
+        raise ProjudiParou(
+            f"autor {cpf} nao foi encontrado no cadastro do Projudi; cadastro novo de PF nao sera inventado"
+        )
+    _selecionar_resultado_documento_exato(driver, cpf, None, log)
+    _selecionar_ou_criar_endereco(driver, _dados_endereco_autor(dados), log)
+
+    entrar_conteudo(driver)
+    WebDriverWait(driver, TIMEOUT).until(
+        lambda d: _digitos(d.find_element(By.ID, "codParte").get_attribute("value"))
+        and d.find_element(By.ID, "codParte").get_attribute("value") != "-1"
+    )
+    nome_tela = driver.find_element(By.ID, "nomeParte").get_attribute("value")
+    if not nome_tela:
+        raise ProjudiParou(f"Projudi perdeu o autor {cpf} antes de Salvar")
+    driver.find_element(By.ID, "nextButton").click()
+    _esperar_etapa(driver, "partes")
+    if not parte_ja_incluida(driver, cpf):
+        raise ProjudiParou(f"Projudi nao confirmou o autor {cpf} apos Salvar")
+    _log(log, f"  OK: autor {nome_tela} ({cpf}) salvo e validado na lista.")
+    return True
+
+
+# Compatibilidade com chamadas feitas durante o mapeamento inicial.
+adicionar_reu_existente = adicionar_reu
+
+
+def adicionar_reus_existentes(driver, dados, log=print):
+    """Inclui sequencialmente os reus; para no primeiro dado inseguro."""
+    for indice, cnpj in enumerate(dados.get("cnpjs_reus") or [], 1):
+        controle_execucao.verificar_pausa()
+        _log(log, f"  PROJUDI: reu {indice}/{len(dados['cnpjs_reus'])}: {cnpj}.")
+        adicionar_reu(driver, cnpj, (dados.get("dados_reus") or {}).get(cnpj) or {}, log)
+    entrar_conteudo(driver)
+    faltantes = [
+        cnpj for cnpj in (dados.get("cnpjs_reus") or [])
+        if not parte_ja_incluida(driver, cnpj)
+    ]
+    if faltantes:
+        raise ProjudiParou(f"faltaram reus na etapa 4: {faltantes}")
+    if detectar_etapa(driver) != "partes":
+        raise ProjudiParou("a tela saiu da etapa 4 depois de cadastrar os reus")
+    _log(log, f"  OK: todos os {len(dados.get('cnpjs_reus') or [])} reus foram validados na etapa 4.")
+    return True
+
+
+def preencher_ate_final_da_etapa_4(driver, dados, log=print):
+    """Retoma pela tela real e para com autor/réus preenchidos na etapa 4."""
+    for _ in range(8):
+        controle_execucao.verificar_pausa()
+        etapa = detectar_etapa(driver)
+        _log(log, f"  PROJUDI: tela observada antes da acao: {etapa} ({_url_interna(driver)}).")
+        if etapa == "painel":
+            abrir_nova_acao(driver, log)
+            continue
+        if etapa == "informacoes_iniciais":
+            preencher_informacoes_iniciais(driver, dados, log)
+            continue
+        if etapa == "tramitacao":
+            preencher_tramitacao(driver, telefone_autor=dados.get("telefone_autor"), log=log)
+            continue
+        if etapa == "informacoes_processuais":
+            preencher_informacoes_processuais(driver, log)
+            continue
+        if etapa == "partes":
+            adicionar_autor_existente(driver, dados, log)
+            adicionar_reus_existentes(driver, dados, log)
+            entrar_conteudo(driver)
+            if detectar_etapa(driver) != "partes":
+                raise ProjudiParou("trava final: Projudi nao permaneceu na etapa 4")
+            return True
+        if etapa in ("cadastro_endereco", "selecao_endereco"):
+            _retomar_endereco_da_parte_atual(driver, dados, etapa, log)
+            continue
+        if etapa == "cadastro_parte":
+            documento, _endereco, nome, papel = _parte_em_andamento(driver, dados)
+            _log(log, f"  PROJUDI: ficha aberta de {papel} '{nome}' relida; tentando apenas concluir esta parte.")
+            _salvar_parte_em_andamento(driver, documento, nome, papel, log)
+            continue
+        raise ProjudiParou(f"tela '{etapa}' ainda nao e uma retomada segura do Projudi")
+    raise ProjudiParou("Projudi mudou de tela vezes demais antes de concluir a etapa 4")

@@ -22,8 +22,11 @@ import re
 import shutil
 import tempfile
 import time
+from urllib.parse import parse_qs, urlparse
 
+import controle_execucao
 import eproc_peticionar
+import extrair_endereco
 import verificar_minuta
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
@@ -33,6 +36,7 @@ from selenium.common.exceptions import (
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
@@ -84,100 +88,206 @@ def _clicar_resiliente_por_xpath(driver, xpath, descricao, log, timeout=15):
     )
 
 
-def _preparar_tjma_e_abrir_novo_processo(driver, log=print, timeout=20):
-    """Percorre Quadro de avisos -> Painel do Usuário -> Novo Processo.
+def _preparar_tjma_e_abrir_novo_processo(
+    driver, url_login_advogado=None, log=print, timeout=20,
+):
+    """Abre Novo Processo no TJMA observando a tela antes de cada acao.
 
-    Fluxo confirmado pelo usuario no PJe-TJMA em 2026-08-03. O acesso
-    direto a ``Processo/cadastrar.seam`` nao e usado nesse tribunal.
+    O fluxo nao presume mais que a pagina continua no passo anterior. Se o
+    usuario clicar manualmente enquanto o robo espera, a proxima observacao
+    reconhece imediatamente Quadro de avisos, Painel do Advogado ou Cadastro
+    de processo e continua a partir dali.
     """
     seletor_materia = "select[id$=':areaDireitoCombo']"
-    if driver.find_elements(By.CSS_SELECTOR, seletor_materia):
-        return
-
-    if "QuadroAviso/" in driver.current_url or "quadro de avisos" in driver.title.lower():
-        # Toast/modal "Certificado próximo de expirar". O componente pode
-        # variar de classe, então ancora no texto e procura o controle X
-        # dentro do menor container visual que o contém.
-        fechou = False
-        for tentativa in range(1, 4):
-            try:
-                fechou = bool(driver.execute_script(
-                    """
-                    const norm = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
-                    const encontrados = [...document.querySelectorAll('body *')]
-                      .filter(e => norm(e.textContent).includes('certificado proximo de expirar'))
-                      .sort((a,b) => (a.getBoundingClientRect().width*a.getBoundingClientRect().height) -
-                                     (b.getBoundingClientRect().width*b.getBoundingClientRect().height));
-                    const titulo = encontrados[0];
-                    if (!titulo) return true;
-                    let caixa = titulo;
-                    for (let nivel=0; nivel<8 && caixa; nivel++, caixa=caixa.parentElement) {
-                      const candidatos = [...caixa.querySelectorAll('button,a,[role=button],span')];
-                      const fechar = candidatos.find(e => {
-                        const t = norm(e.innerText || e.getAttribute('aria-label') || e.getAttribute('title'));
-                        const c = norm(e.className);
-                        return t === 'x' || t === '×' || t.includes('fechar') || t.includes('close') || c.includes('close');
-                      });
-                      if (fechar) { fechar.click(); return true; }
-                    }
-                    return false;
-                    """
-                ))
-                if fechou:
-                    WebDriverWait(driver, 8).until_not(
-                        lambda d: "certificado próximo de expirar" in d.find_element(By.TAG_NAME, "body").text.lower()
-                    )
-                    log("  OK: aviso 'Certificado próximo de expirar' fechado pelo X.")
-                    break
-            except Exception as e:
-                log(f"  AVISO: X do aviso do TJMA ainda nao fechou (tentativa {tentativa}/3): {eproc_peticionar._mensagem_curta(e)}")
-            time.sleep(1.5 * tentativa)
-        if not fechou:
-            raise RuntimeError("PAROU: nao consegui fechar o aviso de certificado do PJe-TJMA apos 3 tentativas.")
-
-        _clicar_resiliente_por_xpath(
-            driver,
-            "//button[contains(normalize-space(.),'PAINEL DO USUÁRIO')]"
-            " | //a[contains(normalize-space(.),'PAINEL DO USUÁRIO')]"
-            " | //input[contains(@value,'PAINEL DO USUÁRIO')]",
-            "clicar em 'Painel do Usuário' no TJMA",
-            log,
-            timeout,
-        )
-        WebDriverWait(driver, timeout).until(
-            lambda d: "QuadroAviso/" not in d.current_url
-        )
-
-    handles_antes = set(driver.window_handles)
+    xpath_painel = (
+        # HTML real confirmado no TJMA em 2026-08-03:
+        # <input type="submit" value="Painel do usuário"
+        #        name="j_id213:j_id214">. O name e dinamico (JSF), portanto
+        # o seletor principal usa type+value e normaliza maiusculas/minusculas.
+        "//input[@type='submit' and "
+        "contains(translate(@value,'abcdefghijklmnopqrstuvwxyzáéíóúãõç','ABCDEFGHIJKLMNOPQRSTUVWXYZÁÉÍÓÚÃÕÇ'),'PAINEL DO USUÁRIO')]"
+        " | //*[@name='j_id213:j_id214']"
+        " | //button[contains(normalize-space(.),'PAINEL DO USUÁRIO')]"
+        " | //a[contains(normalize-space(.),'PAINEL DO USUÁRIO')]"
+        " | //input[contains(@value,'PAINEL DO USUÁRIO')]"
+        " | //button[contains(normalize-space(.),'PAINEL DO ADVOGADO')]"
+        " | //a[contains(normalize-space(.),'PAINEL DO ADVOGADO')]"
+        " | //input[contains(@value,'PAINEL DO ADVOGADO')]"
+        " | //button[contains(normalize-space(.),'PAINEL DO CLIENTE')]"
+        " | //a[contains(normalize-space(.),'PAINEL DO CLIENTE')]"
+        " | //input[contains(@value,'PAINEL DO CLIENTE')]"
+    )
     xpath_novo = (
-        "//a[contains(translate(normalize-space(.),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ'),'NOVO PROCESSO')]"
+        "//*[@id='tabNovoProcesso_lbl']"
+        " | //*[substring(@id, string-length(@id) - string-length('tabNovoProcesso_lbl') + 1) = 'tabNovoProcesso_lbl']"
+        " | //a[contains(translate(normalize-space(.),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ'),'NOVO PROCESSO')]"
         " | //button[contains(translate(normalize-space(.),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ'),'NOVO PROCESSO')]"
-        " | //*[@role='menuitem'][contains(translate(normalize-space(.),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ'),'NOVO PROCESSO')]"
     )
-    try:
-        _clicar_resiliente_por_xpath(driver, xpath_novo, "clicar no menu 'Novo Processo' do TJMA", log, 8)
-    except Exception:
-        # Se o item estiver recolhido, abre o menu hamburguer e tenta de novo.
-        _clicar_resiliente_por_xpath(
-            driver,
-            "//button[contains(@class,'navbar-toggle') or contains(@aria-label,'Menu')]"
-            " | //a[contains(@title,'Menu')] | //*[(self::button or self::a) and .//*[contains(@class,'fa-bars')]]",
-            "abrir o menu do PJe-TJMA",
-            log,
-            8,
-        )
-        _clicar_resiliente_por_xpath(driver, xpath_novo, "clicar no menu 'Novo Processo' do TJMA", log, timeout)
+    handles_conhecidos = set(driver.window_handles)
 
-    WebDriverWait(driver, timeout).until(
-        lambda d: len(set(d.window_handles) - handles_antes) > 0
-        or bool(d.find_elements(By.CSS_SELECTOR, seletor_materia))
-    )
-    novos = list(set(driver.window_handles) - handles_antes)
-    if novos:
-        driver.switch_to.window(novos[-1])
-    WebDriverWait(driver, timeout).until(
-        EC.presence_of_element_located((By.CSS_SELECTOR, seletor_materia))
-    )
+    def _visiveis(by, seletor):
+        try:
+            return [e for e in driver.find_elements(by, seletor) if e.is_displayed()]
+        except Exception:
+            return []
+
+    def _trocar_para_nova_aba():
+        novos = list(set(driver.window_handles) - handles_conhecidos)
+        if novos:
+            driver.switch_to.window(novos[-1])
+            handles_conhecidos.update(novos)
+            return True
+        return False
+
+    def _estado_atual():
+        _trocar_para_nova_aba()
+        if _visiveis(By.CSS_SELECTOR, seletor_materia):
+            return "cadastro"
+        # O ID informado pelo usuario e o indicador mais forte do Painel.
+        # Ele vem antes da URL do Quadro para reconhecer imediatamente uma
+        # navegacao manual ocorrida enquanto uma tentativa anterior esperava.
+        if _visiveis(By.ID, "tabNovoProcesso_lbl") or _visiveis(By.XPATH, xpath_novo):
+            return "painel"
+        try:
+            url = driver.current_url.lower()
+            titulo = driver.title.lower()
+        except Exception:
+            return "carregando"
+        if "processo/cadastrar.seam" in url:
+            return "cadastro_carregando"
+        if "painel_usuario/advogado.seam" in url:
+            return "painel"
+        if "quadroaviso/" in url or "quadro de avisos" in titulo or _visiveis(By.XPATH, xpath_painel):
+            return "quadro_avisos"
+        return "carregando"
+
+    def _aguardar_novo_estado(estado_anterior, segundos=6):
+        fim = time.time() + segundos
+        while time.time() < fim:
+            controle_execucao.verificar_pausa()
+            estado = _estado_atual()
+            if estado != estado_anterior:
+                return estado
+            time.sleep(0.25)
+        return _estado_atual()
+
+    tentativas = {"aviso": 0, "painel": 0, "novo": 0, "carregando": 0}
+    ultimo_estado_logado = None
+
+    # Limite alto apenas evita loop infinito em pagina realmente desconhecida;
+    # cada acao individual continua limitada a no minimo 3 tentativas.
+    for _ in range(40):
+        estado = _estado_atual()
+        if estado != ultimo_estado_logado:
+            log(f"  TJMA: tela observada antes da acao: {estado}.")
+            ultimo_estado_logado = estado
+
+        if estado == "cadastro":
+            log("  OK: TJMA ja esta no Cadastro de processo; nao repetindo cliques anteriores.")
+            return
+
+        if estado == "cadastro_carregando":
+            try:
+                WebDriverWait(driver, timeout).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, seletor_materia))
+                )
+                log("  OK: Cadastro de processo do TJMA terminou de carregar.")
+                return
+            except Exception:
+                tentativas["carregando"] += 1
+                if tentativas["carregando"] >= 3:
+                    raise RuntimeError("PAROU: Cadastro de processo do TJMA abriu, mas o campo Materia nao carregou apos 3 esperas.")
+                continue
+
+        if estado == "quadro_avisos":
+            controles_x = _visiveis(By.CSS_SELECTOR, ".icon-fechar")
+            if controles_x:
+                tentativas["aviso"] += 1
+                try:
+                    ActionChains(driver).move_to_element(controles_x[0]).pause(0.3).click().perform()
+                    log("  OK: X do aviso do TJMA clicado pela classe icon-fechar.")
+                except Exception as e:
+                    log(
+                        f"  AVISO: X do aviso do TJMA nao fechou (tentativa {tentativas['aviso']}/3): "
+                        f"{eproc_peticionar._mensagem_curta(e)}"
+                    )
+                _aguardar_novo_estado("quadro_avisos", 1.5)
+                if tentativas["aviso"] >= 3 and _visiveis(By.CSS_SELECTOR, ".icon-fechar"):
+                    raise RuntimeError("PAROU: nao consegui fechar o aviso de certificado do PJe-TJMA apos 3 tentativas.")
+                continue
+
+            # Aviso ja fechou: busca o botao do painel uma vez. Antes de
+            # repetir, volta ao topo e relê a pagina inteira.
+            botoes_painel = _visiveis(By.XPATH, xpath_painel)
+            if not botoes_painel:
+                tentativas["painel"] += 1
+                novo_estado = _aguardar_novo_estado("quadro_avisos", 2)
+                if novo_estado != "quadro_avisos":
+                    continue
+                if tentativas["painel"] >= 3:
+                    raise RuntimeError("PAROU: Quadro de avisos do TJMA sem botao de Painel apos 3 leituras da tela.")
+                continue
+            tentativas["painel"] += 1
+            try:
+                ActionChains(driver).move_to_element(botoes_painel[0]).pause(0.3).click().perform()
+                log("  OK: botao Painel do Usuario/Advogado clicado no TJMA.")
+            except Exception as e:
+                log(
+                    f"  AVISO: clique no Painel do TJMA falhou (tentativa {tentativas['painel']}/3): "
+                    f"{eproc_peticionar._mensagem_curta(e)}"
+                )
+            novo_estado = _aguardar_novo_estado("quadro_avisos", 6)
+            if novo_estado != "quadro_avisos":
+                continue
+            if tentativas["painel"] >= 3:
+                raise RuntimeError("PAROU: botao do Painel do TJMA permaneceu na tela apos 3 tentativas.")
+            continue
+
+        if estado == "painel":
+            tentativas["novo"] += 1
+            abas_novo = _visiveis(By.ID, "tabNovoProcesso_lbl") or _visiveis(By.XPATH, xpath_novo)
+            if abas_novo:
+                try:
+                    # ActionChains reproduz o clique fisico que funcionou
+                    # manualmente. Nao usa element.click()/JS, que no RichFaces
+                    # do TJMA gerou "this.each is not a function".
+                    ActionChains(driver).move_to_element(abas_novo[0]).pause(0.4).click().perform()
+                    log("  OK: clique fisico no td#tabNovoProcesso_lbl (NOVO PROCESSO) executado.")
+                except Exception as e:
+                    log(
+                        f"  AVISO: clique fisico em NOVO PROCESSO falhou (tentativa {tentativas['novo']}/3): "
+                        f"{eproc_peticionar._mensagem_curta(e)}"
+                    )
+                novo_estado = _aguardar_novo_estado("painel", 8)
+                if novo_estado != "painel":
+                    continue
+            else:
+                log(f"  AVISO: td#tabNovoProcesso_lbl nao apareceu na leitura {tentativas['novo']}/3 do Painel.")
+
+            if tentativas["novo"] < 3:
+                continue
+
+            # Ultima alternativa segura: a sessao ja esta autenticada e ainda
+            # nao existe processo; abre diretamente a mesma tela que o tab abre.
+            if url_login_advogado:
+                destino = url_novo_processo(url_login_advogado)
+                log(f"  RECUPERACAO: 3 cliques no tab falharam; abrindo Cadastro de processo diretamente: {destino}")
+                driver.get(destino)
+                WebDriverWait(driver, timeout).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, seletor_materia))
+                )
+                log("  OK: Cadastro de processo do TJMA aberto pela recuperacao direta.")
+                return
+            raise RuntimeError("PAROU: falha ao abrir NOVO PROCESSO no Painel do TJMA apos 3 tentativas.")
+
+        tentativas["carregando"] += 1
+        time.sleep(1)
+        if tentativas["carregando"] >= 3:
+            raise RuntimeError(
+                f"PAROU: tela do PJe-TJMA nao identificada apos 3 leituras (URL: {driver.current_url})."
+            )
+
+    raise RuntimeError("PAROU: fluxo inicial do PJe-TJMA excedeu o limite de observacoes sem abrir o Cadastro de processo.")
 
 
 def abrir_novo_processo(driver, url_login_advogado, uf=None, log=print, timeout=20):
@@ -188,7 +298,12 @@ def abrir_novo_processo(driver, url_login_advogado, uf=None, log=print, timeout=
     judicial) aparecer, confirmando que a tela carregou.
     """
     if (uf or "").upper() == "MA":
-        _preparar_tjma_e_abrir_novo_processo(driver, log=log, timeout=timeout)
+        _preparar_tjma_e_abrir_novo_processo(
+            driver,
+            url_login_advogado=url_login_advogado,
+            log=log,
+            timeout=timeout,
+        )
     else:
         driver.get(url_novo_processo(url_login_advogado))
 
@@ -211,8 +326,82 @@ def abrir_novo_processo(driver, url_login_advogado, uf=None, log=print, timeout=
 # maiuscula) do label visivel - so adicionar aqui uma aba depois de
 # confirmar o id ao vivo, nunca adivinhar pra uma aba nova sem checar.
 IDS_LBL_ABA_PROCESSO = {
+    "DADOS INICIAIS": "form_lbl",
+    "ASSUNTOS": "assunto_lbl",
     "PARTES": "tabPartes_lbl",
+    "CARACTERISTICAS": "processoPrioridadeProcesso_lbl",
+    "INCLUIR PETICOES E DOCUMENTOS": "novoAnexo_lbl",
+    "PROTOCOLAR INICIAL": "informativo_lbl",
 }
+
+
+ETAPAS_PJE_POR_TAB = {
+    "form": "dados_iniciais",
+    "assunto": "assuntos",
+    "tabpartes": "partes",
+    "partes": "partes",
+    "processoprioridadeprocesso": "caracteristicas",
+    "caracteristicas": "caracteristicas",
+    "novoanexo": "documentos",
+    "documentos": "documentos",
+    "informativo": "protocolar",
+    "protocolar": "protocolar",
+}
+
+
+def detectar_etapa_processo(driver):
+    """Le a etapa REAL do wizard PJe sem clicar nem presumir o passo anterior.
+
+    A aba ``rich-tab-active`` tem prioridade: o RichFaces troca o conteudo por
+    AJAX mas frequentemente deixa a URL parada em ``tab=assunto`` mesmo quando
+    o usuario ja esta em Partes/Caracteristicas/Documentos. A query ``tab=`` e
+    apenas fallback durante uma reconstrução momentanea do DOM. Esta funcao e
+    deliberadamente somente-leitura.
+    """
+    url = driver.current_url or ""
+    url_lower = url.lower()
+    if "processo/cadastrar.seam" in url_lower and "processo/update.seam" not in url_lower:
+        return "dados_iniciais"
+
+    if "processo/update.seam" in url_lower:
+        # O id e a classe destes rotulos foram lidos no DOM real do
+        # PJe-TJMA. Nao usa is_displayed() nem XPath generico aqui.
+        for rotulo in driver.find_elements(By.CSS_SELECTOR, ".rich-tab-header.rich-tab-active"):
+            rotulo_id = (rotulo.get_attribute("id") or "").lower()
+            texto = verificar_minuta._sem_acento(rotulo.text or "").strip().upper()
+            if rotulo_id == "assunto_lbl" or texto == "ASSUNTOS":
+                return "assuntos"
+            if rotulo_id == "tabpartes_lbl" or texto == "PARTES":
+                return "partes"
+            if rotulo_id == "processoprioridadeprocesso_lbl" or texto == "CARACTERISTICAS":
+                return "caracteristicas"
+            if rotulo_id == "novoanexo_lbl" or texto == "INCLUIR PETICOES E DOCUMENTOS":
+                return "documentos"
+            if rotulo_id == "informativo_lbl" or texto == "PROTOCOLAR INICIAL":
+                return "protocolar"
+            if rotulo_id == "form_lbl" or texto == "DADOS INICIAIS":
+                return "dados_iniciais"
+
+        tab = (parse_qs(urlparse(url).query).get("tab") or [""])[0].strip().lower()
+        if tab in ETAPAS_PJE_POR_TAB:
+            return ETAPAS_PJE_POR_TAB[tab]
+
+        marcadores = (
+            ("assuntos", "input[id$=':assuntoCompleto']"),
+            ("partes", "#addParteA, #addParteP"),
+            ("caracteristicas", "#formAdicionarCaracteristicasProcesso\\:valorCausa\\:valorCausaDecoration\\:valorCausa"),
+            ("documentos", "#raTipoDocPrincipal\\:0, input.dz-hidden-input, #btn-assinador"),
+        )
+        for etapa, seletor in marcadores:
+            if driver.find_elements(By.CSS_SELECTOR, seletor):
+                return etapa
+        return "wizard_desconhecido"
+
+    if "quadroaviso/" in url_lower:
+        return "quadro_avisos"
+    if "painel_usuario/advogado.seam" in url_lower:
+        return "painel"
+    return "fora_wizard"
 
 
 def _clicar_aba_processo(driver, texto_aba, log=print, timeout=15):
@@ -320,8 +509,16 @@ def _clicar_aba_processo(driver, texto_aba, log=print, timeout=15):
     def _achar_clicavel(d):
         rotulo = _rotulo_por_id_confirmado()
         if rotulo is not None:
-            clicavel = d.execute_script("return arguments[0].closest('[onclick]') || arguments[0];", rotulo)
-            return clicavel if clicavel.is_displayed() else None
+            # O clique JavaScript no RichFaces do TJMA dispara
+            # ``this.each is not a function``. O elemento *_shifted e o
+            # dono real do onclick; retorna-o sem executar JS da pagina.
+            id_rotulo = rotulo.get_attribute("id") or ""
+            id_clicavel = id_rotulo[:-4] + "_shifted" if id_rotulo.endswith("_lbl") else ""
+            if id_clicavel:
+                encontrados = d.find_elements(By.ID, id_clicavel)
+                if encontrados:
+                    return encontrados[0]
+            return rotulo
         return d.execute_script(
             js_achar_candidatos + """
             if (candidatos.length === 0) return null;
@@ -348,7 +545,10 @@ def _clicar_aba_processo(driver, texto_aba, log=print, timeout=15):
     classe = ""
     for tentativa in range(1, 4):
         elemento_clicavel = WebDriverWait(driver, timeout).until(_achar_clicavel)
-        driver.execute_script("arguments[0].click();", elemento_clicavel)
+        # Clique fisico, com contexto de evento real. No TJMA, chamar
+        # element.click() por JavaScript no componente RichFaces quebra o
+        # handler interno com ``this.each is not a function``.
+        ActionChains(driver).move_to_element(elemento_clicavel).pause(0.2).click().perform()
         time.sleep(2)
         classe = _classe_rotulo_atual().lower()
         if "inactive" not in classe:
@@ -578,6 +778,34 @@ def _carregar_comarcas_pje(uf):
     return _CACHE_COMARCAS_PJE[uf]
 
 
+def _jurisdicao_oficial_por_municipio(uf, municipio):
+    """Consulta municipio sem depender de acento, caixa ou pontuacao."""
+    municipio_norm = verificar_minuta._sem_acento(municipio or "").strip().upper()
+    municipio_norm = municipio_norm.replace("'", "").replace("’", "")
+    municipio_norm = re.sub(r"[^A-Z0-9]+", " ", municipio_norm).strip()
+    for nome_mapa, jurisdicao in _carregar_comarcas_pje(uf).items():
+        nome_norm = verificar_minuta._sem_acento(nome_mapa).strip().upper()
+        nome_norm = nome_norm.replace("'", "").replace("’", "")
+        nome_norm = re.sub(r"[^A-Z0-9]+", " ", nome_norm).strip()
+        if nome_norm == municipio_norm:
+            return jurisdicao
+    return None
+
+
+def _validar_forum_justica_comum_tjma(jurisdicao):
+    """Impede que o fallback territorial do TJMA escolha JEC/CEJUSC."""
+    texto = verificar_minuta._sem_acento(jurisdicao or "").strip().upper()
+    if not texto.startswith("FORUM "):
+        raise RuntimeError(
+            f"PAROU: jurisdicao mapeada para o TJMA nao e um Forum da Justica Comum: '{jurisdicao}'."
+        )
+    if "JUIZADO" in texto or "CEJUSC" in texto:
+        raise RuntimeError(
+            f"PAROU: jurisdicao proibida para o rito ordinario no TJMA: '{jurisdicao}'."
+        )
+    return jurisdicao
+
+
 def preencher_dados_iniciais(driver, materia_texto, jurisdicao_texto, classe_texto, uf=None, log=print, timeout=20):
     """
     Preenche a cascata Materia -> Jurisdicao -> Classe judicial da aba
@@ -608,21 +836,41 @@ def preencher_dados_iniciais(driver, materia_texto, jurisdicao_texto, classe_tex
         raise RuntimeError(f"PAROU: nao consegui selecionar Materia '{materia_texto}' - preencher manualmente.")
     log(f"  OK: Materia = '{materia_texto}'.")
 
-    jurisdicao_usada = jurisdicao_texto
-    if not _selecionar_select_css_resiliente(
-        driver, "select[id$=':jurisdicaoCombo']", jurisdicao_texto, log, "Jurisdicao", timeout
-    ):
-        comarca_oficial = _carregar_comarcas_pje(uf).get(jurisdicao_texto)
-        if comarca_oficial and comarca_oficial != jurisdicao_texto and _selecionar_select_css_resiliente(
-            driver, "select[id$=':jurisdicaoCombo']", comarca_oficial, log, "Jurisdicao", timeout
+    uf_norm = (uf or "").strip().upper()
+    jurisdicao_oficial = _jurisdicao_oficial_por_municipio(uf_norm, jurisdicao_texto)
+
+    # No TJMA a combo de Jurisdicao mistura 112 Foruns com Juizados e
+    # CEJUSCs (177 opcoes observadas ao vivo em 03/08/2026). Por isso nao
+    # tenta a cidade por substring: resolve antes MUNICIPIO -> FORUM e exige
+    # o texto exato da opcao de Justica Comum.
+    if uf_norm == "MA" and jurisdicao_oficial:
+        jurisdicao_usada = _validar_forum_justica_comum_tjma(jurisdicao_oficial)
+        if not _selecionar_select_css_resiliente(
+            driver, "select[id$=':jurisdicaoCombo']", jurisdicao_usada, log, "Jurisdicao", timeout
         ):
-            jurisdicao_usada = comarca_oficial
-            log(f"  OK: '{jurisdicao_texto}' nao tem comarca propria - usada a comarca oficial "
-                f"'{comarca_oficial}' (comarcas_pje/{(uf or '').upper()}.json).")
-        else:
-            raise RuntimeError(f"PAROU: nao consegui selecionar Jurisdicao '{jurisdicao_texto}' - preencher manualmente.")
+            raise RuntimeError(
+                f"PAROU: o Forum oficial de '{jurisdicao_texto}' ('{jurisdicao_usada}') "
+                "nao apareceu entre as opcoes atuais do PJe-TJMA."
+            )
+        log(
+            f"  OK: municipio '{jurisdicao_texto}' -> Jurisdicao '{jurisdicao_usada}' "
+            "(mapa oficial TJMA + comparacao com a combo real)."
+        )
     else:
-        log(f"  OK: Jurisdicao = '{jurisdicao_usada}'.")
+        jurisdicao_usada = jurisdicao_texto
+        if not _selecionar_select_css_resiliente(
+            driver, "select[id$=':jurisdicaoCombo']", jurisdicao_texto, log, "Jurisdicao", timeout
+        ):
+            if jurisdicao_oficial and jurisdicao_oficial != jurisdicao_texto and _selecionar_select_css_resiliente(
+                driver, "select[id$=':jurisdicaoCombo']", jurisdicao_oficial, log, "Jurisdicao", timeout
+            ):
+                jurisdicao_usada = jurisdicao_oficial
+                log(f"  OK: '{jurisdicao_texto}' nao tem comarca propria - usada a comarca oficial "
+                    f"'{jurisdicao_oficial}' (comarcas_pje/{uf_norm}.json).")
+            else:
+                raise RuntimeError(f"PAROU: nao consegui selecionar Jurisdicao '{jurisdicao_texto}' - preencher manualmente.")
+        else:
+            log(f"  OK: Jurisdicao = '{jurisdicao_usada}'.")
 
     if not _selecionar_select_css_resiliente(
         driver, "select[id$=':classeJudicialCombo']", classe_texto, log, "Classe judicial", timeout
@@ -774,34 +1022,29 @@ def _linha_resultado_assunto_por_palavra_chave(driver, palavras_chave, timeout=1
     return None
 
 
-# Termos de busca tentados EM SEQUENCIA pro assunto padrao de Ludopatia -
-# a arvore de Assuntos varia por tribunal (confirmado ao vivo: TJBA nao
-# tinha nenhuma folha de jogo/aposta sob "Dano material"/"Dano Moral", so
-# "Jogo e Aposta" isolado resolveu). Pedido explicito do usuario
-# 2026-08-03: nunca travar/desistir na 1a tentativa - tentar "Dano
-# material" primeiro (mesma prioridade ja usada no eproc, ver
-# eproc_peticionar.TEXTO_ASSUNTO), so cair pros termos de jogo/aposta se
-# a arvore desse tribunal especifico nao tiver folha de jogo sob dano
-# material.
-TERMOS_BUSCA_ASSUNTO_LUDOPATIA = ["Dano material", "Jogo e aposta", "Jogo"]
+# Ordem universal de assunto dos casos de Ludopatia (todos os PJes): Jogo
+# primeiro; Dano material somente como fallback. Cada termo traz tambem as
+# palavras que DEVEM existir na linha escolhida, para nunca clicar no
+# primeiro resultado da tabela sem validar seu conteudo.
+BUSCAS_ASSUNTO_LUDOPATIA = (
+    ("Jogo e aposta", ("JOGO", "APOSTA")),
+    ("Jogo", ("JOGO", "APOSTA")),
+    ("Dano material", ("DANO MATERIAL",)),
+)
+TERMOS_BUSCA_ASSUNTO_LUDOPATIA = [termo for termo, _ in BUSCAS_ASSUNTO_LUDOPATIA]
 
 
 def buscar_e_incluir_assunto_ludopatia(driver, log=print, timeout=15):
     """
-    Inclui o assunto de Jogo/Aposta pro caso padrao de Ludopatia,
-    tentando VARIOS termos de busca em sequencia
-    (TERMOS_BUSCA_ASSUNTO_LUDOPATIA) antes de desistir - a arvore de
-    Assuntos varia por tribunal, entao o termo que funcionou num TJ pode
-    nao existir noutro (ou vice-versa). Pra cada termo, escaneia os
-    resultados por uma linha que mencione 'JOGO' ou 'APOSTA' no texto
-    (nunca clica "o primeiro resultado" as cegas, nunca inventa um
-    codigo) - clica Adicionar na primeira linha que bater assim que
-    achar.
+    Inclui Jogo/Aposta como prioridade. Somente se as buscas de Jogo nao
+    encontrarem uma folha incluitivel, tenta Dano material. Nunca clica o
+    primeiro resultado as cegas: a linha deve conter as palavras esperadas
+    para a etapa atual.
 
     Retorna True se incluiu, False se NENHUM dos termos trouxe resultado
     utilizavel (preencher manualmente - nunca insiste infinitamente).
     """
-    for termo in TERMOS_BUSCA_ASSUNTO_LUDOPATIA:
+    for termo, palavras_esperadas in BUSCAS_ASSUNTO_LUDOPATIA:
         campo = WebDriverWait(driver, timeout).until(
             EC.presence_of_element_located((By.CSS_SELECTOR, "input[id$=':assuntoCompleto']"))
         )
@@ -811,10 +1054,14 @@ def buscar_e_incluir_assunto_ludopatia(driver, log=print, timeout=15):
         form.find_element(By.XPATH, ".//input[@value='Pesquisar']").click()
         time.sleep(1.5)
 
-        tr = _linha_resultado_assunto_por_palavra_chave(driver, ["JOGO", "APOSTA"], timeout=timeout)
+        tr = _linha_resultado_assunto_por_palavra_chave(
+            driver, palavras_esperadas, timeout=timeout
+        )
         if tr is None:
-            log(f"  AVISO: busca por '{termo}' nao trouxe nenhum resultado com 'Jogo'/'Aposta' no texto - "
-                "tentando o proximo termo.")
+            log(
+                f"  AVISO: busca por '{termo}' nao trouxe resultado com "
+                f"{list(palavras_esperadas)} no texto - tentando o proximo termo."
+            )
             continue
 
         # CONFIRMADO AO VIVO 2026-08-03 (PJe-TJRN): a 1a <td> da linha e o
@@ -823,14 +1070,37 @@ def buscar_e_incluir_assunto_ludopatia(driver, log=print, timeout=15):
         # a ordem das colunas variar entre tribunais).
         celulas = tr.find_elements(By.TAG_NAME, "td")
         codigo_incluido = next((c.text.strip() for c in celulas if c.text.strip()), "?")
+        texto_assunto_incluido = " ".join(tr.text.split())
         tr.find_element(By.CSS_SELECTOR, "a[title='Adicionar']").click()
-        time.sleep(1.5)
-        log(f"  OK: assunto (codigo {codigo_incluido}) incluido como Assunto Principal - buscado por '{termo}'.")
+        WebDriverWait(driver, timeout).until(
+            lambda d: assunto_associado_ja_existe(d)
+        )
+        log(
+            f"  OK: assunto confirmado na tabela de associados antes de avancar: "
+            f"codigo {codigo_incluido}, busca '{termo}', linha "
+            f"'{texto_assunto_incluido}'."
+        )
         return True
 
-    log("  AVISO: nenhum termo de busca ('Dano material'/'Jogo e aposta'/'Jogo') encontrou assunto com "
-        "'Jogo'/'Aposta' no texto - preencher manualmente.")
+    log(
+        "  AVISO: nao encontrei Jogo/Aposta e o fallback Dano material "
+        "tambem nao existe - preencher manualmente."
+    )
     return False
+
+
+def assunto_associado_ja_existe(driver):
+    """Confirma se a tabela ESQUERDA de assuntos associados ja tem dados.
+
+    Em uma retomada, qualquer assunto que o usuario tenha associado
+    manualmente deve ser respeitado. Cabecalho/rodape nao contam como dado.
+    """
+    return bool(
+        driver.find_elements(
+            By.CSS_SELECTOR,
+            "#l_processoAssuntoListList\\:tb > tr.rich-table-row",
+        )
+    )
 
 
 # ---------------------------------------------------------------------
@@ -1035,16 +1305,33 @@ def adicionar_endereco_por_cep(driver, cep, numero, bairro=None, logradouro=None
         log("  AVISO: campo de CEP inline nao existe nesta tela - usando o fluxo alternativo via modal 'PESQUISAR ENDEREÇO' (padrao visto no TJPA).")
         return _adicionar_endereco_via_modal_pesquisa(driver, cep, numero, bairro, logradouro, log, timeout)
 
-    _digitar_com_mascara(campo_cep, re.sub(r"\D", "", cep), log=log, delay=0.2)
-    time.sleep(2.5)
-
-    try:
-        sugestao = driver.find_element(
+    def _buscar_sugestao(cep_tentativa):
+        _digitar_com_mascara(
+            campo_cep, re.sub(r"\D", "", cep_tentativa), log=log, delay=0.2
+        )
+        time.sleep(2.5)
+        sugestoes = driver.find_elements(
             By.XPATH,
             "//span[contains(@id,'colunaSugestaoEndereco') and normalize-space(text())!='']",
         )
-    except Exception:
-        log(f"  AVISO: nenhuma sugestao de endereco apareceu pro CEP '{cep}' - preencher manualmente.")
+        return sugestoes[0] if sugestoes else None
+
+    cep_usado = cep
+    sugestao = _buscar_sugestao(cep_usado)
+    if sugestao is None:
+        cep_000 = extrair_endereco.cep_com_final_000(cep)
+        if cep_000:
+            log(
+                f"  AVISO: nenhuma sugestão para o CEP {cep}; "
+                f"tentando CEP-base {cep_000}."
+            )
+            cep_usado = cep_000
+            sugestao = _buscar_sugestao(cep_usado)
+    if sugestao is None:
+        log(
+            f"  AVISO: nenhuma sugestao de endereco apareceu nem para '{cep}' "
+            f"nem para '{cep_usado}' - preencher manualmente."
+        )
         return False
     linha_sugestao = driver.execute_script(
         "return arguments[0].closest('tr') || arguments[0];", sugestao
@@ -1060,7 +1347,7 @@ def adicionar_endereco_por_cep(driver, cep, numero, bairro=None, logradouro=None
     )
     if not campo_bairro.get_attribute("value") and bairro:
         campo_bairro.send_keys(bairro)
-        log(f"  AVISO: CEP {cep} nao trouxe Bairro (comum em CEP generico de cidade pequena) - "
+        log(f"  AVISO: CEP {cep_usado} nao trouxe Bairro (comum em CEP generico de cidade pequena) - "
             f"preenchido manualmente com '{bairro}' (extraido da minuta).")
 
     campo_logradouro = WebDriverWait(driver, timeout).until(
@@ -1068,7 +1355,7 @@ def adicionar_endereco_por_cep(driver, cep, numero, bairro=None, logradouro=None
     )
     if not campo_logradouro.get_attribute("value") and logradouro:
         campo_logradouro.send_keys(logradouro)
-        log(f"  AVISO: CEP {cep} nao trouxe Logradouro - preenchido manualmente com "
+        log(f"  AVISO: CEP {cep_usado} nao trouxe Logradouro - preenchido manualmente com "
             f"'{logradouro}' (extraido da minuta).")
 
     if numero:
@@ -1095,7 +1382,7 @@ def adicionar_endereco_por_cep(driver, cep, numero, bairro=None, logradouro=None
         botao_sim = WebDriverWait(driver, 3).until(
             EC.visibility_of_element_located((By.ID, "confirmForm:yesCommandButton"))
         )
-        log(f"  AVISO: CEP {cep} ja tinha um endereco cadastrado pra esse CPF/CNPJ (base nacional do PJe) - "
+        log(f"  AVISO: CEP {cep_usado} ja tinha um endereco cadastrado pra esse CPF/CNPJ (base nacional do PJe) - "
             "confirmando duplicata (clicando 'Sim').")
         driver.execute_script("arguments[0].click();", botao_sim)
         time.sleep(1.5)
@@ -1107,12 +1394,12 @@ def adicionar_endereco_por_cep(driver, cep, numero, bairro=None, logradouro=None
         "el => el.textContent.includes('Selecione ao menos um endereço'));"
     )
     if aviso_bloqueado:
-        log(f"  AVISO: endereco do CEP {cep} NAO foi incluido de verdade (aviso 'Selecione ao menos um "
+        log(f"  AVISO: endereco do CEP {cep_usado} NAO foi incluido de verdade (aviso 'Selecione ao menos um "
             "endereço' continua na tela, provavelmente Bairro/Logradouro obrigatorios ainda vazios) - "
             "preencher manualmente.")
         return False
 
-    log(f"  OK: endereco do CEP {cep} incluido.")
+    log(f"  OK: endereco do CEP {cep_usado} incluido.")
     return True
 
 
@@ -1162,9 +1449,6 @@ def _adicionar_endereco_via_modal_pesquisa(driver, cep, numero, bairro, logradou
         campo_busca = WebDriverWait(driver, timeout).until(
             EC.visibility_of_element_located((By.XPATH, "//div[contains(@id,'mpSelecionadorFrom')]//input[@type='text']"))
         )
-    campo_busca.clear()
-    campo_busca.send_keys(re.sub(r"\D", "", cep))
-
     # TJPA: o modal RichFaces e anexado fora do <form> do wizard; portanto
     # o input nao possui ancestor::form (erro real de 2026-08-03). Escopa o
     # clique pelo container do proprio modal, que existe nos dois layouts.
@@ -1172,37 +1456,54 @@ def _adicionar_endereco_via_modal_pesquisa(driver, cep, numero, bairro, logradou
         By.XPATH,
         "ancestor::div[contains(@id,'mpSelecionadorFrom') or contains(@class,'rich-modalpanel')][1]",
     )
-    ultimo_erro_pesquisa = None
-    for tentativa in range(1, 4):
-        try:
-            botao_pesquisar = modal.find_element(
-                By.XPATH,
-                ".//input[@value='Pesquisar'] | .//button[contains(normalize-space(.),'PESQUISAR')]",
-            )
+    def _pesquisar_cep_modal(cep_tentativa):
+        campo_busca.clear()
+        campo_busca.send_keys(re.sub(r"\D", "", cep_tentativa))
+        ultimo_erro = None
+        for tentativa in range(1, 4):
             try:
-                botao_pesquisar.click()
-            except Exception:
-                driver.execute_script("arguments[0].click();", botao_pesquisar)
-            WebDriverWait(driver, timeout).until(
-                lambda d: len(d.find_elements(By.CSS_SELECTOR, "a[id$=':Add']")) > 0
-            )
-            break
-        except Exception as e:
-            ultimo_erro_pesquisa = e
+                botao_pesquisar = modal.find_element(
+                    By.XPATH,
+                    ".//input[@value='Pesquisar'] | .//button[contains(normalize-space(.),'PESQUISAR')]",
+                )
+                try:
+                    botao_pesquisar.click()
+                except Exception:
+                    driver.execute_script("arguments[0].click();", botao_pesquisar)
+                WebDriverWait(driver, timeout).until(
+                    lambda d: len(d.find_elements(By.CSS_SELECTOR, "a[id$=':Add']")) > 0
+                )
+                return True, None
+            except Exception as e:
+                ultimo_erro = e
+                log(
+                    f"  AVISO: pesquisa do CEP {cep_tentativa} no modal falhou "
+                    f"(tentativa {tentativa}/3) - relendo botao/resultados."
+                )
+                time.sleep(1.5 * tentativa)
+        return False, ultimo_erro
+
+    cep_usado = cep
+    encontrou, ultimo_erro_pesquisa = _pesquisar_cep_modal(cep_usado)
+    if not encontrou:
+        cep_000 = extrair_endereco.cep_com_final_000(cep)
+        if cep_000:
             log(
-                f"  AVISO: pesquisa de endereco no modal TJPA falhou "
-                f"(tentativa {tentativa}/3) - relendo botao/resultados."
+                f"  AVISO: modal não encontrou o CEP {cep}; "
+                f"tentando CEP-base {cep_000}."
             )
-            time.sleep(1.5 * tentativa)
-    else:
+            cep_usado = cep_000
+            encontrou, ultimo_erro_pesquisa = _pesquisar_cep_modal(cep_usado)
+    if not encontrou:
         raise RuntimeError(
-            "PAROU: modal PESQUISAR ENDEREÇO nao retornou resultados apos 3 tentativas: "
+            "PAROU: modal PESQUISAR ENDEREÇO nao retornou resultados para o CEP original "
+            "nem para o CEP-base após 3 tentativas cada: "
             f"{eproc_peticionar._mensagem_curta(ultimo_erro_pesquisa)}"
         )
 
     links_add = driver.find_elements(By.CSS_SELECTOR, "a[id$=':Add']")
     if not links_add:
-        log(f"  AVISO: nenhum resultado de endereco encontrado pro CEP '{cep}' (modal 'PESQUISAR ENDEREÇO') - preencher manualmente.")
+        log(f"  AVISO: nenhum resultado de endereco encontrado pro CEP '{cep_usado}' (modal 'PESQUISAR ENDEREÇO') - preencher manualmente.")
         return False
     driver.execute_script("arguments[0].click();", links_add[0])
     time.sleep(2)
@@ -1210,12 +1511,12 @@ def _adicionar_endereco_via_modal_pesquisa(driver, cep, numero, bairro, logradou
     campo_bairro = driver.find_element(By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeBairro']")
     if not campo_bairro.get_attribute("value") and bairro:
         campo_bairro.send_keys(bairro)
-        log(f"  AVISO: CEP {cep} nao trouxe Bairro (CEP generico de cidade) - preenchido manualmente com '{bairro}' (extraido da minuta).")
+        log(f"  AVISO: CEP {cep_usado} nao trouxe Bairro (CEP generico de cidade) - preenchido manualmente com '{bairro}' (extraido da minuta).")
 
     campo_logradouro = driver.find_element(By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeLogradouro']")
     if not campo_logradouro.get_attribute("value") and logradouro:
         campo_logradouro.send_keys(logradouro)
-        log(f"  AVISO: CEP {cep} nao trouxe Logradouro - preenchido manualmente com '{logradouro}' (extraido da minuta).")
+        log(f"  AVISO: CEP {cep_usado} nao trouxe Logradouro - preenchido manualmente com '{logradouro}' (extraido da minuta).")
 
     if numero:
         campo_numero = driver.find_element(By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconumeroEndereco']")
@@ -1231,7 +1532,7 @@ def _adicionar_endereco_via_modal_pesquisa(driver, cep, numero, bairro, logradou
         botao_sim = WebDriverWait(driver, 3).until(
             EC.visibility_of_element_located((By.ID, "confirmForm:yesCommandButton"))
         )
-        log(f"  AVISO: CEP {cep} ja tinha um endereco cadastrado pra esse CPF/CNPJ (base nacional do PJe) - "
+        log(f"  AVISO: CEP {cep_usado} ja tinha um endereco cadastrado pra esse CPF/CNPJ (base nacional do PJe) - "
             "confirmando duplicata (clicando 'Sim').")
         driver.execute_script("arguments[0].click();", botao_sim)
         time.sleep(1.5)
@@ -1243,11 +1544,11 @@ def _adicionar_endereco_via_modal_pesquisa(driver, cep, numero, bairro, logradou
         "el => el.textContent.includes('Selecione ao menos um endereço'));"
     )
     if aviso_bloqueado:
-        log(f"  AVISO: endereco do CEP {cep} NAO foi incluido de verdade (aviso 'Selecione ao menos um "
+        log(f"  AVISO: endereco do CEP {cep_usado} NAO foi incluido de verdade (aviso 'Selecione ao menos um "
             "endereço' continua na tela) - preencher manualmente.")
         return False
 
-    log(f"  OK: endereco do CEP {cep} incluido (via modal 'PESQUISAR ENDEREÇO').")
+    log(f"  OK: endereco do CEP {cep_usado} incluido (via modal 'PESQUISAR ENDEREÇO').")
     return True
 
 
@@ -1314,6 +1615,30 @@ def adicionar_autor_completo(driver, dados, log=print, timeout=15):
         log("  AVISO: minuta nao trouxe CEP do autor - endereco NAO incluido (preencher manualmente).")
 
     finalizar_cadastro_parte(driver, log=log)
+
+
+def documento_ja_vinculado_nas_partes(driver, documento):
+    """Le a aba Partes e procura CPF/CNPJ ja vinculado, sem abrir modal.
+
+    A comparacao ignora pontuacao. E usada somente depois de a aba PARTES
+    estar ativa, evitando duplicar autor/reu ao retomar uma falha no meio
+    dessa etapa.
+    """
+    esperado = re.sub(r"\D", "", documento or "")
+    if not esperado:
+        return False
+    html_sem_pontuacao = re.sub(r"\D", "", driver.page_source or "")
+    return esperado in html_sem_pontuacao
+
+
+def modal_pesquisa_endereco_aberto(driver):
+    """Detecta o modal alternativo de endereco sem usar XPath amplo."""
+    return bool(
+        driver.find_elements(
+            By.CSS_SELECTOR,
+            "div[id*='mpSelecionadorFrom'] input[type='text']",
+        )
+    )
 
 
 # ---------------------------------------------------------------------
@@ -1539,10 +1864,11 @@ CLASSIFICACAO_ANEXOS_PJE = [
     # com a chave singular abaixo) - precisa de entrada propria, senao cai
     # em "Outros documentos" por engano.
     ("DOCUMENTOS PESSOAIS E COMPROVANTES", "Documento de Identificação"),
-    ("DOCUMENTO PESSOAL", "Documento de Identificação"),
-    ("COMPROVANTE DE RESIDENCIA", "Documento de Comprovação"),
+    # Tipos confirmados visualmente no PJe-TJMA em 2026-08-03.
+    ("DOCUMENTO PESSOAL", "Documento Diverso"),
+    ("COMPROVANTE DE RESIDENCIA", "Comprovante de endereço"),
     ("EXTRATOS BANCARIOS", "Documento de Comprovação"),
-    ("PRINTS DAS PLATAFORMAS", "Documento de Comprovação"),
+    ("PRINTS DAS PLATAFORMAS", "Documento Diverso"),
     ("DECLARACAO DE HIPOSSUFICIENCIA", "Outros documentos"),
     ("AUTORIZACAO DE QUEBRA DE SIGILO BANCARIO", "Outros documentos"),
 ]
@@ -1845,6 +2171,7 @@ def classificar_anexos(driver, nomes_arquivos_em_ordem, log=print, timeout=15):
         )
 
     for i, nome_arquivo in enumerate(nomes_arquivos_em_ordem):
+        controle_execucao.verificar_pausa()
         tipo = _tipo_documento_padrao_pje(nome_arquivo)
         # CONFIRMADO AO VIVO 2026-08-03 (PJe-TJPA, cliente Lueryson Cardoso
         # da Cunha, anexo 4 de 8): "stale element reference" logo no inicio
@@ -1890,7 +2217,45 @@ def classificar_anexos(driver, nomes_arquivos_em_ordem, log=print, timeout=15):
 # Assinatura (PJe Office) e aba "PROTOCOLAR INICIAL"
 # ---------------------------------------------------------------------
 
-def assinar_documentos(driver, log=print, timeout=10):
+def garantir_todos_documentos_sigiloso(driver, log=print, timeout=15):
+    """Marca e CONFIRMA o sigilo da peticao principal e de todos os anexos."""
+    seletor = (
+        "#sigDPCBDecoration\\:sigDPCB, "
+        "input[type='checkbox'][id*='sigCB']"
+    )
+    checkboxes = driver.find_elements(By.CSS_SELECTOR, seletor)
+    if not checkboxes:
+        raise RuntimeError("PAROU: nenhum checkbox de Sigiloso foi encontrado na tela de Documentos.")
+
+    for indice in range(len(checkboxes)):
+        for tentativa in range(1, 4):
+            atuais = driver.find_elements(By.CSS_SELECTOR, seletor)
+            if indice >= len(atuais):
+                time.sleep(1)
+                continue
+            checkbox = atuais[indice]
+            if checkbox.is_selected():
+                break
+            try:
+                ActionChains(driver).move_to_element(checkbox).pause(0.2).click().perform()
+            except Exception:
+                checkbox.click()
+            time.sleep(1.5)
+        else:
+            raise RuntimeError(
+                f"PAROU: documento {indice + 1} continuou sem Sigiloso apos 3 tentativas."
+            )
+
+    WebDriverWait(driver, timeout).until(
+        lambda d: all(
+            e.is_selected()
+            for e in d.find_elements(By.CSS_SELECTOR, seletor)
+        )
+    )
+    log(f"  OK: sigilo confirmado em todos os {len(checkboxes)} documento(s) visiveis.")
+
+
+def assinar_documentos(driver, log=print, timeout=20):
     """
     Clica em 'Assinar documento(s)' (id='btn-assinador') na aba INCLUIR
     PETICOES E DOCUMENTOS. CONFIRMADO AO VIVO em 2026-08-02: esse botao NAO
@@ -1932,10 +2297,45 @@ def assinar_documentos(driver, log=print, timeout=10):
     mapear/automatizar a janela nativa 'PJe - Informe a senha' (hoje sem
     suporte em pin_certificado.py).
     """
-    btn = driver.find_element(By.ID, "btn-assinador")
-    btn.click()
-    time.sleep(timeout)
-    log("  Clique em 'Assinar documento(s)' feito - aguardando confirmação (janela nativa de PIN pode aparecer).")
+    garantir_todos_documentos_sigiloso(driver, log=log, timeout=timeout)
+
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            # O botao fica com texto "AGUARDANDO A CLASSIFICACAO..." e
+            # desabilitado enquanto algum Tipo de documento esta vazio.
+            # Nunca clica antes de conferir os combos reais.
+            def _pronto(d):
+                selects = d.find_elements(By.CSS_SELECTOR, "select[id$=':tipoDoc']")
+                for select_el in selects:
+                    escolhido = Select(select_el).first_selected_option.text.strip()
+                    if not escolhido or "SELECIONE" in verificar_minuta._sem_acento(escolhido).upper():
+                        return False
+                botoes = d.find_elements(By.ID, "btn-assinador")
+                if not botoes:
+                    return False
+                botao = botoes[0]
+                return botao if botao.is_enabled() and botao.is_displayed() else False
+
+            btn = WebDriverWait(driver, timeout).until(_pronto)
+            ActionChains(driver).move_to_element(btn).pause(0.3).click().perform()
+            log(
+                "  OK: botao 'ASSINAR DOCUMENTO(S)' clicado - aguardando a janela nativa do PJe Office/PIN."
+            )
+            time.sleep(2)
+            return True
+        except Exception as e:
+            ultimo_erro = e
+            log(
+                f"  AVISO: botao ASSINAR DOCUMENTO(S) ainda nao ficou pronto/clicavel "
+                f"(tentativa {tentativa}/3): {eproc_peticionar._mensagem_curta(e)}"
+            )
+            time.sleep(1.5 * tentativa)
+
+    raise RuntimeError(
+        "PAROU: nao consegui clicar em ASSINAR DOCUMENTO(S) apos confirmar tipos e sigilo: "
+        f"{eproc_peticionar._mensagem_curta(ultimo_erro)}"
+    )
 
 
 def resolver_conflito_competencia(driver, texto_competencia, log=print, timeout=15):
@@ -2140,6 +2540,7 @@ def _achar_select_razao_social(driver, nome_encontrado, log, timeout=15):
     nome_norm = verificar_minuta._sem_acento(nome_encontrado or "").strip().upper()
     fim = time.time() + timeout
     while time.time() < fim:
+        controle_execucao.verificar_pausa()
         for sel in driver.find_elements(By.TAG_NAME, "select"):
             if not sel.is_displayed():
                 continue

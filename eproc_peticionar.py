@@ -61,6 +61,7 @@ import tempfile
 import time
 
 import configuracoes
+import controle_execucao
 import extrair_endereco
 import telegram_alertas
 import tj_browser
@@ -94,36 +95,19 @@ NUMERO_WHATSAPP_BOT = configuracoes.WHATSAPP_NUMERO_PADRAO
 # (Google Drive, Telegram etc.) - so precisamos do nome do arquivo.
 NOME_ARQUIVO_PROTOCOLADO = "PROTOCOLADO.txt"
 
-# Texto do assunto padrao dos casos de Ludopatia (mesmo em todos os
-# clientes ate hoje) e o codigo-folha correspondente na arvore de assuntos
-# do eproc-TJSP, confirmado ao vivo 2x (Elisa Fernandes e Edson Osvaldo da
-# Silva): pasta "Indenizacao por dano material (022002)" > folha
-# "Indenizacao por dano material (02200208)" - existem irmaos homonimos
-# na mesma pasta (Acidente de transito, Direito de imagem, Lei de
-# imprensa, Servicos de Saude, Atraso na Entrega do Imovel), NUNCA usar so
-# o texto pra desambiguar (por isso _buscar_e_incluir_assunto tenta o
-# CODIGO exato primeiro, so caindo pro "primeiro que aparecer" se essa
-# folha especifica nao existir nesse tribunal).
-TEXTO_ASSUNTO = "Dano material"
-CODIGO_ASSUNTO = "02200208"
-
-# Fallback quando o assunto principal nao existe na arvore de assuntos
-# desse tribunal - atualizado em 2026-07-31 (usuario testou ao vivo pela
-# manha): "Obrigacoes" NAO e uma folha de verdade (tem filhos por baixo,
-# sem icone de incluir proprio) e o comportamento do site do eproc varia
-# de manha/tarde pra outros horarios - "Jogo" e o novo termo de fallback.
-# Sem codigo conhecido de antemao (varia por tribunal) - a busca usa
-# deteccao generica (primeiro assunto incluivel que aparecer).
-TEXTO_ASSUNTO_FALLBACK = "Jogo"
-
-# 3o nivel de fallback (pedido do escritorio em 2026-07-31, regra de
-# negocio: NUNCA trocar de regional/foro so pra achar assunto - a peticao
-# sempre vai pra mesma regional da minuta). Se nem 'Dano material' nem
-# 'Jogo' existirem na arvore dessa regional, busca por 'Direito Civil' (a
-# categoria de topo do ramo civel) e inclui QUALQUER folha (assunto real,
-# ultimo nivel) que aparecer primeiro dentro dela - mesma deteccao
-# generica de _buscar_e_incluir_assunto ja usada no fallback anterior.
-TEXTO_ASSUNTO_FALLBACK_2 = "Direito Civil"
+# Regra universal dos casos de Ludopatia (alterada em 2026-08-04 depois de
+# distribuicao indevida no TJRJ): procurar/incluir JOGO primeiro. Somente
+# se nenhuma folha de Jogo/Aposta existir, tentar Dano material.
+#
+# O codigo de Jogo varia entre tribunais (TJRJ retornou 010301), portanto a
+# busca principal e textual. Para Dano material, tenta primeiro a folha
+# exata 02200208 conhecida no TJSP e so depois a folha incluitivel filtrada.
+# Nunca cai em "qualquer assunto de Direito Civil": isso ja chegou a expor
+# "Bem de Familia Legal" e pode alterar a competencia da distribuicao.
+TEXTO_ASSUNTO = "Jogo"
+CODIGO_ASSUNTO = None
+TEXTO_ASSUNTO_FALLBACK = "Dano material"
+CODIGO_ASSUNTO_FALLBACK = "02200208"
 
 VALOR_RITO_ORDINARIO = "2"
 VALOR_CLASSE_PROCEDIMENTO_COMUM_CIVEL = "0000000029"
@@ -158,6 +142,13 @@ CLASSIFICACAO_DOCUMENTOS_EPROC = (
     # completo nao batia com nada no autocomplete e forcava o fallback
     # pesado "Listar todos" (248 opcoes, risco de travar o JS do site).
     ("EXTRATOS BANCARIOS", "EXTRATO"),
+    # O autocomplete dos eProcs encontra este tipo de forma mais confiavel
+    # quando recebe apenas o prefixo "Comprovante de". O texto final varia
+    # entre os catalogos dos tribunais ("Comprovante de Residencia" no
+    # TJRJ; alguns exibem "Comprovante de Endereco"), por isso a pesquisa e
+    # os resultados aceitos sao tratados separadamente mais abaixo.
+    ("COMPROVANTE DE RESIDENCIA", "COMPROVANTE DE RESIDÊNCIA"),
+    ("COMPROVANTE DE ENDERECO", "COMPROVANTE DE RESIDÊNCIA"),
     ("DOCUMENTOS PESSOAIS", "COMPROVANTES"),
     ("AUTORIZACAO DE QUEBRA DE SIGILO BANCARIO", "DECLARAÇÃO"),
     # Confirmado pelo usuario 2026-07-31.
@@ -407,14 +398,20 @@ def coletar_dados_cliente(pasta_cliente):
     valor_causa = extrair_endereco.extrair_valor_causa(texto)
     foro_regional = extrair_endereco.extrair_foro_regional(texto)
     profissao_autor = extrair_endereco.extrair_profissao_autor(texto)
+    nacionalidade_autor = extrair_endereco.extrair_nacionalidade_autor(texto)
+    estado_civil_autor = extrair_endereco.extrair_estado_civil_autor(texto)
     rg_numero_autor, rg_orgao_autor = extrair_endereco.extrair_rg_autor(texto)
     sexo_autor = extrair_endereco.extrair_sexo_autor(texto)
 
     m_cpf = RE_CPF_AUTOR.search(texto)
     cpf_autor = m_cpf.group(1) if m_cpf else None
 
-    cnpjs_brutos = RE_CNPJ.findall(texto)
-    cnpjs_reus = list(dict.fromkeys(cnpjs_brutos))  # dedup preservando ordem
+    # Nao use todos os CNPJs citados no documento como partes. Minutas com
+    # muitos reus tambem mencionam filiais, empresas do mesmo grupo e
+    # litisconsortes expressamente reservados para inclusao futura. Quando
+    # existem blocos ``Nº RÉU``, extrair_cnpjs_reus usa somente o primeiro
+    # CNPJ de cada bloco numerado; modelos antigos mantem o fallback.
+    cnpjs_reus = extrair_endereco.extrair_cnpjs_reus(texto)
     dados_reus = extrair_endereco.extrair_dados_reus(texto, cnpjs_reus)
 
     if not valor_causa:
@@ -484,11 +481,14 @@ def coletar_dados_cliente(pasta_cliente):
         "valor_causa": valor_causa,
         "cpf_autor": cpf_autor,
         "profissao_autor": profissao_autor,
+        "nacionalidade_autor": nacionalidade_autor,
+        "estado_civil_autor": estado_civil_autor,
         "rg_numero_autor": rg_numero_autor,
         "rg_orgao_autor": rg_orgao_autor,
         "sexo_autor": sexo_autor,
         "cep_autor": info_endereco["cep"],
         "numero_endereco_autor": info_endereco["numero"],
+        "complemento_endereco_autor": info_endereco.get("complemento"),
         "cnpjs_reus": cnpjs_reus,
         "dados_reus": dados_reus,
         "arquivos_upload": [os.path.join(pasta_cliente, n) for n in nomes_pdf_upload],
@@ -498,6 +498,7 @@ def coletar_dados_cliente(pasta_cliente):
     log(f"   cidade={dados['cidade']} uf={dados['uf']} bairro={dados['bairro']} foro_regional={dados['foro_regional']}")
     log(f"   valor_causa=R$ {dados['valor_causa']}")
     log(f"   cpf_autor={dados['cpf_autor']} profissao_autor={dados['profissao_autor']} "
+        f"nacionalidade={dados['nacionalidade_autor']} estado_civil={dados['estado_civil_autor']} "
         f"rg_autor={dados['rg_numero_autor']} {dados['rg_orgao_autor'] or ''}")
     log(f"   {len(dados['cnpjs_reus'])} reu(s): {dados['cnpjs_reus']}")
     for cnpj, dr in dados_reus.items():
@@ -837,6 +838,87 @@ def _candidatos_termo_localidade(foro_regional):
     return unicos
 
 
+# Localidades judiciais especializadas que jamais podem receber uma acao
+# civel comum de Ludopatia. Em 2026-08-04, Samuel Werick de Azevedo foi
+# distribuido para a 1a Vara de Familia de Resende. O log antigo guardou
+# apenas value=399, mas o algoritmo aceitava qualquer primeira opcao que
+# contivesse "Resende", inclusive Familia.
+TERMOS_PROIBIDOS_LOCALIDADE_EPROC = (
+    "GARANTIA",
+    "CRIMINAL",
+    "PENAL",
+    "JUIZADO",
+    "JEC",
+    "FAMILIA",
+    "ORFAOS",
+    "SUCESSOES",
+    "INFANCIA",
+    "JUVENTUDE",
+    "IDOSO",
+    "FAZENDA PUBLICA",
+    "EMPRESARIAL",
+    "REGISTRO PUBLICO",
+    "ACIDENTE DO TRABALHO",
+    "VIOLENCIA DOMESTICA",
+)
+
+
+def _localidade_eproc_proibida(texto):
+    texto_norm = verificar_minuta._sem_acento(texto).upper()
+    return next(
+        (termo for termo in TERMOS_PROIBIDOS_LOCALIDADE_EPROC if termo in texto_norm),
+        None,
+    )
+
+
+def _filtrar_localidades_eproc_seguras(opcoes):
+    return [(valor, texto) for valor, texto in opcoes if not _localidade_eproc_proibida(texto)]
+
+
+def _proibir_localidade_eproc_especializada(texto):
+    termo = _localidade_eproc_proibida(texto)
+    if termo:
+        raise RuntimeError(
+            "BLOQUEIO DE SEGURANCA: Localidade Judicial especializada "
+            f"proibida para esta acao ('{texto}', termo detectado: '{termo}'). "
+            "O processo NAO pode avancar nem ser protocolado."
+        )
+
+
+def _escolher_localidade_eproc_por_cidade(opcoes_seguras, cidade):
+    """
+    Prefere o nome generico exato da cidade/vara; nunca pega simplesmente
+    a primeira substring quando mais de uma opcao segura ainda coincide.
+    """
+    cidade_norm = verificar_minuta._sem_acento(cidade).strip().upper()
+    candidatos = [
+        (valor, texto)
+        for valor, texto in opcoes_seguras
+        if cidade_norm in verificar_minuta._sem_acento(texto).upper()
+    ]
+    preferencias_exatas = {
+        cidade_norm,
+        f"VARA DE {cidade_norm}",
+        f"COMARCA DE {cidade_norm}",
+    }
+    exatos = [
+        (valor, texto)
+        for valor, texto in candidatos
+        if verificar_minuta._sem_acento(texto).strip().upper() in preferencias_exatas
+    ]
+    if len(exatos) == 1:
+        return exatos[0][0]
+    if len(candidatos) == 1:
+        return candidatos[0][0]
+    if len(candidatos) > 1:
+        raise RuntimeError(
+            f"BLOQUEIO DE SEGURANCA: cidade '{cidade}' corresponde a varias "
+            f"Localidades Judiciais seguras: {[texto for _, texto in candidatos]}. "
+            "Nao vou escolher a primeira opcao nem protocolar no escuro."
+        )
+    return None
+
+
 def preencher_etapa1(driver, dados):
     log("=" * 70)
     log("ETAPA 1/5 - Informacoes do processo")
@@ -872,11 +954,15 @@ def preencher_etapa1(driver, dados):
     # Juizado Especial por engano - JEC e SEMPRE uma OPCAO do autor,
     # NUNCA o default automatico (Lei 9.099/95 - ver
     # tj_catalog.json/SP/regra_foro_capital/ate_40_sm).
-    RUIDO_LOCALIDADE = ("GARANTIA", "CRIMINAL", "PENAL", "JUIZADO", "JEC")
-    opcoes_local = [
-        (v, t) for v, t in opcoes_local_todas
-        if not any(ruido in verificar_minuta._sem_acento(t).upper() for ruido in RUIDO_LOCALIDADE)
+    opcoes_local = _filtrar_localidades_eproc_seguras(opcoes_local_todas)
+    opcoes_rejeitadas = [
+        texto for _, texto in opcoes_local_todas if _localidade_eproc_proibida(texto)
     ]
+    if opcoes_rejeitadas:
+        log(
+            "Localidades especializadas removidas da selecao automatica: "
+            f"{opcoes_rejeitadas}."
+        )
 
     # Regra de negocio do escritorio (confirmada 2026-07-31): a peticao
     # SEMPRE vai pra mesma regional/foro que consta na minuta - nunca
@@ -935,11 +1021,8 @@ def preencher_etapa1(driver, dados):
             log(f"Localidade casada pelo BAIRRO do endereco '{dados['bairro']}' (minuta nao citava Foro/Regional no cabecalho).")
 
     if not alvo_local and dados["cidade"]:
-        # Busca por substring (nunca comparar nome exato - comarcas da
-        # Capital aparecem com nome de Foro anexado, nao so o nome da cidade).
-        cidade_norm = verificar_minuta._sem_acento(dados["cidade"])
-        alvo_local = next(
-            (v for v, t in opcoes_local if cidade_norm in verificar_minuta._sem_acento(t)), None
+        alvo_local = _escolher_localidade_eproc_por_cidade(
+            opcoes_local, dados["cidade"]
         )
 
     if not alvo_local:
@@ -948,12 +1031,27 @@ def preencher_etapa1(driver, dados):
             f"foro_regional='{dados['foro_regional']}' entre as opcoes do combo."
         )
 
-    verificar_minuta.proibir_juizado_especial(
-        next(t for v, t in opcoes_local_todas if v == alvo_local), log=log
-    )
+    texto_localidade_escolhida = next(t for v, t in opcoes_local_todas if v == alvo_local)
+    _proibir_localidade_eproc_especializada(texto_localidade_escolhida)
+    verificar_minuta.proibir_juizado_especial(texto_localidade_escolhida, log=log)
 
     sel_local.select_by_value(alvo_local)
-    log(f"Localidade selecionada: value={alvo_local}")
+    # Relê a selecao real depois do evento do portal. Nunca confia somente
+    # no value solicitado: AJAX ou valores duplicados podem trocar o item.
+    texto_localidade_confirmada = sel_local.first_selected_option.text
+    valor_localidade_confirmada = sel_local.first_selected_option.get_attribute("value")
+    _proibir_localidade_eproc_especializada(texto_localidade_confirmada)
+    if valor_localidade_confirmada != alvo_local:
+        raise RuntimeError(
+            "BLOQUEIO DE SEGURANCA: o eProc nao manteve a Localidade Judicial "
+            f"solicitada (pedido value={alvo_local}; confirmado "
+            f"value={valor_localidade_confirmada}, texto='{texto_localidade_confirmada}')."
+        )
+    log(
+        "Localidade Judicial selecionada e confirmada: "
+        f"'{texto_localidade_confirmada}' (value={valor_localidade_confirmada})."
+    )
+    driver._vitorbot_localidade_judicial_confirmada = texto_localidade_confirmada
 
     sel_rito = _esperar_select_populado(driver, "selRitoProcesso")
     sel_rito.select_by_value(VALOR_RITO_ORDINARIO)
@@ -1084,73 +1182,6 @@ def _buscar_e_incluir_assunto(driver, texto_assunto, codigo_esperado, log, timeo
     return codigo
 
 
-def _abrir_categoria_e_incluir_primeiro_assunto(driver, texto_categoria, log, timeout=10):
-    """
-    3o nivel de fallback (TEXTO_ASSUNTO_FALLBACK_2 = 'Direito Civil').
-    Diferente de _buscar_e_incluir_assunto: 'texto_categoria' e uma
-    CATEGORIA DE TOPO da arvore (uma pasta), nao uma folha - filtrar por
-    ela so realca/encontra a propria pasta, FECHADA, sem revelar os
-    assuntos (folhas) por baixo (confirmado ao vivo no TJRJ: o filtro
-    'Direito Civil' so mostrava 'DIREITO CIVIL (02)' fechada, nada mais,
-    entao nenhum 'imgIncluirNNN' aparecia e a busca generica falhava).
-
-    Por isso, depois de filtrar, esta funcao PRECISA abrir essa pasta
-    (clicar no icone de toggle do jstree - so se ainda estiver fechada,
-    pra nao fechar por engano um no ja aberto) antes de procurar o
-    primeiro assunto (folha) disponivel pra incluir entre os filhos
-    revelados - normalmente o primeiro em ordem alfabetica (ex.: 'Bem de
-    Família Legal' dentro de 'Direito Civil' no TJRJ).
-
-    Retorna o CODIGO (str) do assunto incluido se abriu a pasta e incluiu
-    alguma folha, None se a categoria nao foi encontrada ou nao havia
-    nenhuma folha disponivel dentro dela.
-    """
-    campo = driver.find_element(By.ID, "txtFiltroPesquisa")
-    campo.clear()
-    campo.send_keys(texto_categoria)
-    driver.find_element(By.ID, "btnFiltrar").click()
-    log(f"Busca por categoria '{texto_categoria}' filtrada - abrindo a pasta pra revelar os assuntos dentro dela...")
-
-    categoria_norm = verificar_minuta._sem_acento(texto_categoria).upper()
-    try:
-        no_categoria = WebDriverWait(driver, timeout).until(
-            lambda d: next(
-                (
-                    a for a in d.find_elements(By.CSS_SELECTOR, "a.jstree-anchor")
-                    if categoria_norm in verificar_minuta._sem_acento(a.text).upper()
-                ),
-                None,
-            )
-        )
-    except Exception:
-        no_categoria = None
-
-    if not no_categoria:
-        log(f"   AVISO: categoria '{texto_categoria}' nao encontrada na arvore.")
-        return None
-
-    li_categoria = no_categoria.find_element(By.XPATH, "./..")
-    if "jstree-closed" in (li_categoria.get_attribute("class") or ""):
-        li_categoria.find_element(By.CSS_SELECTOR, ".jstree-ocl").click()
-        log(f"   OK: pasta '{texto_categoria}' aberta.")
-
-    def _qualquer_codigo_disponivel(d):
-        return d.execute_script(
-            "var els = document.querySelectorAll(\"[id^='imgIncluir']\");"
-            "return els.length ? els[0].id.substring('imgIncluir'.length) : null;"
-        )
-
-    try:
-        codigo = WebDriverWait(driver, timeout).until(_qualquer_codigo_disponivel)
-    except Exception:
-        log(f"   AVISO: nenhum assunto (folha) disponivel dentro de '{texto_categoria}'.")
-        return None
-
-    driver.execute_script(f"incluirAssunto('{codigo}')")
-    log(f"Assunto incluido via JS: incluirAssunto('{codigo}') (primeiro dentro de '{texto_categoria}').")
-    return codigo
-
-
 def _confirmar_inclusao_assunto_se_necessario(driver, log, timeout=3):
     """
     Alguns tribunais (confirmado ao vivo no TJRJ) exigem uma confirmacao
@@ -1175,9 +1206,9 @@ def _confirmar_inclusao_assunto_se_necessario(driver, log, timeout=3):
 
 def preencher_etapa2(driver):
     """
-    Retorna True se incluiu um assunto (principal '{TEXTO_ASSUNTO}',
-    fallback 1 '{TEXTO_ASSUNTO_FALLBACK}' ou fallback 2
-    '{TEXTO_ASSUNTO_FALLBACK_2}') e avancou pra etapa 3/5; False se nao
+    Retorna True se incluiu Jogo/Aposta ou, se indisponivel, Dano material
+    e avancou pra etapa 3/5; False se nenhum dos dois existir. Nunca inclui
+    um terceiro assunto generico.
     conseguiu. NUNCA mostra dialogo nem pergunta nada sozinha - quem chama
     (orquestrador_eproc.processar_um_cliente_eproc) e quem decide o que
     fazer com uma falha (pedir ajuda ao advogado, abrir fallback de
@@ -1185,28 +1216,37 @@ def preencher_etapa2(driver):
     orquestrador_eproc._pedir_decisao), unificado num UNICO dialogo pro
     app inteiro.
 
-    IMPORTANTE (regra de negocio do escritorio, 2026-07-31): a peticao
-    SEMPRE fica na mesma regional/foro da minuta - nunca troca de
-    Localidade Judicial pra achar assunto (ver preencher_etapa1). Os 3
-    niveis de fallback abaixo procuram DENTRO da mesma regional.
+    IMPORTANTE: a peticao SEMPRE fica na mesma regional/foro da minuta e
+    so existem os dois niveis Jogo -> Dano material nessa regional.
     """
     log("=" * 70)
     log("ETAPA 2/5 - Assuntos")
 
-    incluido = _buscar_e_incluir_assunto(driver, TEXTO_ASSUNTO, CODIGO_ASSUNTO, log)
-
-    if not incluido:
-        log(f"AVISO: assunto principal '{TEXTO_ASSUNTO}' nao encontrado nesta arvore - tentando o fallback '{TEXTO_ASSUNTO_FALLBACK}'.")
-        incluido = _buscar_e_incluir_assunto(driver, TEXTO_ASSUNTO_FALLBACK, None, log)
-
-    if not incluido:
-        log(f"AVISO: '{TEXTO_ASSUNTO_FALLBACK}' tambem nao encontrado - tentando o 2o fallback '{TEXTO_ASSUNTO_FALLBACK_2}' (qualquer assunto dessa categoria, mesma regional).")
-        incluido = _abrir_categoria_e_incluir_primeiro_assunto(driver, TEXTO_ASSUNTO_FALLBACK_2, log)
+    termo_incluido = TEXTO_ASSUNTO
+    incluido = _buscar_e_incluir_assunto(
+        driver, TEXTO_ASSUNTO, CODIGO_ASSUNTO, log
+    )
 
     if not incluido:
         log(
-            f"AVISO: nem '{TEXTO_ASSUNTO}', '{TEXTO_ASSUNTO_FALLBACK}' nem '{TEXTO_ASSUNTO_FALLBACK_2}' "
-            "foram encontrados na arvore de assuntos.",
+            f"AVISO: assunto principal '{TEXTO_ASSUNTO}' nao encontrado nesta "
+            f"arvore - somente agora tentando o fallback "
+            f"'{TEXTO_ASSUNTO_FALLBACK}'."
+        )
+        incluido = _buscar_e_incluir_assunto(
+            driver,
+            TEXTO_ASSUNTO_FALLBACK,
+            CODIGO_ASSUNTO_FALLBACK,
+            log,
+        )
+        if incluido:
+            termo_incluido = TEXTO_ASSUNTO_FALLBACK
+
+    if not incluido:
+        log(
+            f"AVISO: nem o assunto principal '{TEXTO_ASSUNTO}' nem o fallback "
+            f"'{TEXTO_ASSUNTO_FALLBACK}' foram encontrados. Nao vou escolher "
+            "outro assunto nem avancar.",
             "ERROR",
         )
         return False
@@ -1226,28 +1266,46 @@ def preencher_etapa2(driver):
     try:
         WebDriverWait(driver, 10).until(lambda d: incluido in d.find_element(By.TAG_NAME, "body").text)
     except Exception:
-        log(f"   AVISO: nao confirmei o codigo '{incluido}' na tabela de Assuntos selecionados a tempo - seguindo mesmo assim.")
+        log(
+            f"AVISO: o codigo '{incluido}' nao apareceu na tabela de Assuntos "
+            "selecionados. Nao vou avancar para Partes.",
+            "ERROR",
+        )
+        return False
+
+    log(
+        f"OK: assunto confirmado na tabela antes de avancar: busca "
+        f"'{termo_incluido}', codigo incluido={incluido}."
+    )
 
     sel_comp = Select(WebDriverWait(driver, 10).until(
         EC.presence_of_element_located((By.ID, "selNumCodCompetencia"))
     ))
 
-    # Confirmado ao vivo no TJRJ (fallback 'Direito Civil' -> 'Bem de
-    # Familia Legal'): o proprio eproc AUTO-SELECIONA a Competencia assim
-    # que o assunto e incluido, quando so existe uma opcao valida pra esse
-    # assunto especifico (ex.: 'Orfaos e Sucessoes' pra Bem de Familia
-    # Legal - NAO e 'Civel'). Forcar 'Civel' nesse caso falhava (nao
-    # encontrada) e retornava False mesmo com o assunto ja incluido com
-    # sucesso, gerando um erro enganoso ("nao consegui incluir o assunto")
-    # quando na verdade so a Competencia que era outra. Por isso, se o
-    # eproc ja deixou algo selecionado (nao e o placeholder), respeita e
-    # NAO mexe; so forca 'Civel' quando nada foi pre-selecionado.
+    # O eProc pode auto-selecionar a Competencia a partir do assunto. Isso
+    # nao e confiavel: um fallback antigo chegou a produzir "Orfaos e
+    # Sucessoes". So aceita uma pre-selecao cujo texto seja explicitamente
+    # Civil/Civel e que nao contenha especializacao proibida.
     selecionada = sel_comp.first_selected_option
     valor_atual = selecionada.get_attribute("value")
     ja_preenchida = bool(valor_atual) and valor_atual not in ("-1", "0") and not selecionada.text.strip().lower().startswith("selecione")
 
     if ja_preenchida:
-        log(f"Competencia ja preenchida automaticamente pelo eproc ao incluir o assunto: '{selecionada.text}' (mantida sem alterar).")
+        competencia_norm = verificar_minuta._sem_acento(selecionada.text).upper()
+        if "CIVIL" not in competencia_norm or any(
+            termo in competencia_norm
+            for termo in ("FAMILIA", "ORFAOS", "SUCESSOES", "INFANCIA", "JUIZADO")
+        ):
+            log(
+                "BLOQUEIO: o eProc auto-selecionou competencia incompatível "
+                f"com a acao civil comum: '{selecionada.text}'. Nao vou avancar.",
+                "ERROR",
+            )
+            return False
+        log(
+            "Competencia auto-selecionada pelo eProc foi validada como civel: "
+            f"'{selecionada.text}'."
+        )
     else:
         # O VALUE da opcao "Civel" varia por tribunal (ex.: '114' no
         # eproc-TJSP, mas nao existe esse value no eproc-TJSC) - seleciona
@@ -1264,7 +1322,18 @@ def preencher_etapa2(driver):
         #      "Cível" (escrito com E), so "Civil" (com I), entao o termo
         #      1 sozinho NUNCA bateria aqui.
         #   3. "Civil" - fallback bem generico (ultimo recurso).
-        opcoes_comp = [(o.get_attribute("value"), o.text) for o in sel_comp.options]
+        termos_competencia_proibidos = (
+            "FAMILIA", "ORFAOS", "SUCESSOES", "INFANCIA", "JUIZADO"
+        )
+        opcoes_comp_todas = [(o.get_attribute("value"), o.text) for o in sel_comp.options]
+        opcoes_comp = [
+            (valor, texto)
+            for valor, texto in opcoes_comp_todas
+            if not any(
+                termo in verificar_minuta._sem_acento(texto).upper()
+                for termo in termos_competencia_proibidos
+            )
+        ]
         candidatos_termo_competencia = ("Cível", "Responsabilidade Civil", "Civil")
         valor_comp = None
         for termo in candidatos_termo_competencia:
@@ -1278,10 +1347,27 @@ def preencher_etapa2(driver):
                 log(f"Competencia casada pelo termo '{termo}'.")
                 break
         if not valor_comp:
-            log(f"AVISO: nenhuma opcao de Competencia civel encontrada. Opcoes disponiveis: {opcoes_comp}", "ERROR")
+            log(f"AVISO: nenhuma opcao de Competencia civel encontrada. Opcoes seguras: {opcoes_comp}", "ERROR")
             return False
         sel_comp.select_by_value(valor_comp)
-        log(f"Competencia selecionada (value='{valor_comp}').")
+        competencia_confirmada = sel_comp.first_selected_option.text
+        competencia_confirmada_norm = verificar_minuta._sem_acento(
+            competencia_confirmada
+        ).upper()
+        if "CIVIL" not in competencia_confirmada_norm or any(
+            termo in competencia_confirmada_norm
+            for termo in termos_competencia_proibidos
+        ):
+            log(
+                f"BLOQUEIO: Competencia selecionada nao e civel comum: "
+                f"'{competencia_confirmada}'. Nao vou avancar.",
+                "ERROR",
+            )
+            return False
+        log(
+            f"Competencia civel selecionada e confirmada: "
+            f"'{competencia_confirmada}' (value='{valor_comp}')."
+        )
 
     driver.find_element(By.ID, "sbmProcessoEtapa2").click()
     log("'Proxima >' (etapa 2) clicado.")
@@ -1313,7 +1399,20 @@ def preencher_etapa2(driver):
 # combo concorda em genero ('Não Declarada'), o que a lista so-masculina
 # original NUNCA batia - o combo ficava sem selecionar nada, um campo
 # obrigatorio vazio, mesmo essa funcao ja rodando normalmente.
-_TERMOS_NAO_DECLARADO = ("nao declarado", "nao declarada", "nao informado", "nao informada")
+_TERMOS_NAO_DECLARADO = {
+    "nao declarado", "nao declarada", "nao informado", "nao informada",
+    "nao especificado", "nao especificada", "nao identificado",
+    "nao identificada", "nao consta", "sem informacao", "ignorado",
+    "ignorada", "desconhecido", "desconhecida", "nao definido",
+    "nao definida", "indefinido", "indefinida", "nao cadastrado",
+    "nao cadastrada", "sem declaracao", "sem dados", "n i",
+}
+
+
+def _eh_opcao_nao_identificada(texto):
+    normalizado = verificar_minuta._sem_acento(texto or "").strip().lower()
+    normalizado = re.sub(r"[\s:;,./()\[\]{}_-]+", " ", normalizado).strip()
+    return normalizado in _TERMOS_NAO_DECLARADO
 
 
 def _valor_select_vazio(valor):
@@ -1358,13 +1457,45 @@ def _preencher_combos_nao_declarados(driver, log, log_prefixo=""):
 
             opcoes = [(o.get_attribute("value"), o.text) for o in Select(sel_el).options]
             alvo = next(
-                (v for v, t in opcoes if verificar_minuta._sem_acento(t).strip().lower() in _TERMOS_NAO_DECLARADO),
+                (v for v, t in opcoes if _eh_opcao_nao_identificada(t)),
                 None,
             )
             if alvo is not None:
                 Select(sel_el).select_by_value(alvo)
                 nome_campo = sel_el.get_attribute("id") or sel_el.get_attribute("name") or "(sem id)"
                 log(f"{log_prefixo}: combo '{nome_campo}' marcado como 'Nao Declarado' (nao consta na minuta).")
+        except Exception:
+            continue
+
+    # Algumas versões/tribunais exibem autodeclarações como rádio em vez
+    # de combo. Só escolhe "Não Declarado" quando NENHUM rádio daquele
+    # grupo já está marcado; nunca sobrescreve dado vindo da integração.
+    radios_por_nome = {}
+    for radio in driver.find_elements(By.CSS_SELECTOR, "input[type='radio']"):
+        try:
+            # O input real costuma ficar oculto por CSS e o label é o
+            # controle visível; por isso não usa radio.is_displayed().
+            radios_por_nome.setdefault(
+                radio.get_attribute("name") or radio.get_attribute("id"), []
+            ).append(radio)
+        except Exception:
+            continue
+    for nome_grupo, radios in radios_por_nome.items():
+        try:
+            if any(r.is_selected() for r in radios):
+                continue
+            for radio in radios:
+                id_radio = radio.get_attribute("id")
+                labels = driver.find_elements(By.CSS_SELECTOR, f"label[for='{id_radio}']") if id_radio else []
+                texto = " ".join(label.text for label in labels)
+                if (
+                    labels
+                    and labels[0].is_displayed()
+                    and _eh_opcao_nao_identificada(texto)
+                ):
+                    driver.execute_script("arguments[0].click();", labels[0] if labels else radio)
+                    log(f"{log_prefixo}: rádio '{nome_grupo}' marcado como 'Nao Declarado' (nao consta na minuta).")
+                    break
         except Exception:
             continue
 
@@ -1640,17 +1771,61 @@ def _incluir_endereco_pessoa(driver, dados_pessoa, log_prefixo):
             log(f"{log_prefixo}: ja existe um endereco incluido na lista - nao mexe.")
             return
 
-        campo_cep = driver.find_element(By.ID, "txtCep")
-        campo_cep.clear()
-        campo_cep.send_keys(cep)
-        driver.execute_script("buscarCEP(document.getElementById('txtCep').value);")
-
-        try:
-            WebDriverWait(driver, 8).until(
-                lambda d: (d.find_element(By.ID, "txtEndLog").get_attribute("value") or "").strip()
+        def _consultar_cep_eproc(cep_tentativa):
+            campo = driver.find_element(By.ID, "txtCep")
+            campo.clear()
+            campo.send_keys(cep_tentativa)
+            driver.execute_script(
+                "buscarCEP(document.getElementById('txtCep').value);"
             )
-        except Exception:
-            pass  # buscarCEP pode nao resolver o CEP (comum em cidades pequenas/rurais) - fallback abaixo cobre isso
+            limite = time.time() + 8
+            while time.time() < limite:
+                controle_execucao.verificar_pausa()
+                try:
+                    alerta = driver.switch_to.alert
+                    texto_alerta = alerta.text or ""
+                    alerta.accept()
+                    texto_norm = verificar_minuta._sem_acento(texto_alerta).upper()
+                    if "CEP" in texto_norm and any(
+                        termo in texto_norm
+                        for termo in ("NAO ENCONTRADO", "INEXISTENTE", "INVALIDO")
+                    ):
+                        return "nao_encontrado"
+                except Exception:
+                    pass
+
+                logradouro_atual = (
+                    driver.find_element(By.ID, "txtEndLog").get_attribute("value") or ""
+                ).strip()
+                bairro_atual = (
+                    driver.find_element(By.ID, "txtBairro").get_attribute("value") or ""
+                ).strip()
+                uf_atual = driver.find_element(By.ID, "selUf").get_attribute("value") or ""
+                if logradouro_atual or bairro_atual or not _valor_select_vazio(uf_atual):
+                    return "resolvido"
+
+                texto_pagina = verificar_minuta._sem_acento(
+                    driver.find_element(By.TAG_NAME, "body").text or ""
+                ).upper()
+                if "CEP" in texto_pagina and any(
+                    termo in texto_pagina
+                    for termo in ("NAO ENCONTRADO", "INEXISTENTE", "INVALIDO")
+                ):
+                    return "nao_encontrado"
+                time.sleep(0.35)
+            return "sem_resultado"
+
+        cep_usado = cep
+        resultado_cep = _consultar_cep_eproc(cep_usado)
+        if resultado_cep != "resolvido":
+            cep_000 = extrair_endereco.cep_com_final_000(cep)
+            if cep_000:
+                log(
+                    f"{log_prefixo}: CEP {cep} não foi encontrado; "
+                    f"tentando CEP-base {cep_000}."
+                )
+                cep_usado = cep_000
+                resultado_cep = _consultar_cep_eproc(cep_usado)
 
         campo_log = driver.find_element(By.ID, "txtEndLog")
         if not (campo_log.get_attribute("value") or "").strip():
@@ -1658,7 +1833,7 @@ def _incluir_endereco_pessoa(driver, dados_pessoa, log_prefixo):
                 campo_log.clear()
                 campo_log.send_keys(dados_pessoa["logradouro"])
                 log(f"{log_prefixo}: Logradouro preenchido a partir da minuta (buscarCEP não resolveu o CEP "
-                    f"'{cep}'): '{dados_pessoa['logradouro']}'.")
+                    f"'{cep_usado}'): '{dados_pessoa['logradouro']}'.")
             else:
                 log(f"   AVISO: Logradouro vazio (buscarCEP nao resolveu) e a minuta nao trouxe logradouro pra "
                     f"preencher manualmente ({log_prefixo}) - Incluir vai travar.")
@@ -1702,7 +1877,7 @@ def _incluir_endereco_pessoa(driver, dados_pessoa, log_prefixo):
                 WebDriverWait(driver, 10).until(_endereco_apareceu_na_lista)
                 log(
                     f"{log_prefixo}: endereco incluido e confirmado na lista "
-                    f"a partir do CEP da minuta ({cep})."
+                    f"a partir do CEP consultado ({cep_usado})."
                 )
                 return
             except Exception as e:
@@ -2051,6 +2226,7 @@ def preencher_etapa4_reus(driver, dados):
     log(f"ETAPA 4/5 - Partes (reus) - {len(dados['cnpjs_reus'])} CNPJ(s)")
 
     for idx, cnpj in enumerate(dados["cnpjs_reus"], 1):
+        controle_execucao.verificar_pausa()
         dados_reu = dados.get("dados_reus", {}).get(cnpj) or {}
         dados_pessoa_reu = {
             "cep": dados_reu.get("cep"),
@@ -2082,6 +2258,16 @@ def preencher_etapa4_reus(driver, dados):
 
 def _nome_sanitizado(nome_original):
     sem_ext, ext = os.path.splitext(nome_original)
+    # A minuta oficial permanece com "🔵 CONFERIDO" na pasta local. Esse
+    # marcador de controle nunca deve aparecer no documento enviado ao TJ;
+    # ele é retirado apenas desta cópia temporária de upload.
+    sem_ext = re.sub(
+        r"^[^A-Za-z0-9]*CONFERIDO[\s\-–—:]*",
+        "",
+        sem_ext,
+        count=1,
+        flags=re.IGNORECASE,
+    )
     limpo = RE_CARACTER_INVALIDO_ARQUIVO.sub("", sem_ext)
     limpo = re.sub(r"\s{2,}", " ", limpo).strip()
     return f"{limpo}{ext}"
@@ -2116,6 +2302,21 @@ def _tipo_documento_para_arquivo(nome_arquivo):
         if chave in nome_norm:
             return tipo
     return None
+
+
+def _parametros_pesquisa_tipo_documento(tipo_texto):
+    """Retorna (texto_digitado, textos_aceitos) para o autocomplete."""
+    tipo_norm = verificar_minuta._sem_acento(tipo_texto)
+    if tipo_norm in {"OUTROS", "OUTROS DOCUMENTOS"}:
+        # TJRJ: opcao exata "OUTROS"; TJSP: "OUTROS DOCUMENTOS".
+        # Digitar apenas o prefixo atende os dois catalogos sem if por TJ.
+        return "OUTROS", ("OUTROS", "OUTROS DOCUMENTOS")
+    if tipo_norm in {"COMPROVANTE DE RESIDENCIA", "COMPROVANTE DE ENDERECO"}:
+        return (
+            "Comprovante de",
+            ("COMPROVANTE DE RESIDÊNCIA", "COMPROVANTE DE ENDEREÇO"),
+        )
+    return tipo_texto, (tipo_texto,)
 
 
 # Widgets de autocomplete (jQuery UI e afins) tipicamente selecionam a
@@ -2162,7 +2363,7 @@ def _confirmar_lista_fechou(driver, opcao_clicada, indice, tipo_texto, log, time
         )
 
 
-def _escolher_opcao_lista(driver, alvo_norm, tipo_texto, indice, timeout):
+def _escolher_opcao_lista(driver, alvos_norm, tipo_texto, indice, timeout):
     """
     Dado que uma lista <ul><li> de sugestoes esta (ou deveria estar)
     visivel na pagina, espera ela aparecer e tenta achar a opcao certa:
@@ -2200,19 +2401,75 @@ def _escolher_opcao_lista(driver, alvo_norm, tipo_texto, indice, timeout):
     visiveis = _opcoes_visiveis(driver)
     pares = [(li, verificar_minuta._sem_acento(li.text)) for li in visiveis]
 
-    correspondente = next((li for li, t in pares if t == alvo_norm), None)
+    # Respeita a ordem dos aliases: para comprovante, por exemplo, prefere
+    # "Residencia" e aceita "Endereco" quando esse for o nome do catalogo
+    # local. Isso permite digitar o prefixo curto sem escolher uma sugestao
+    # arbitraria caso o portal ofereca mais de uma.
+    correspondente = None
+    for alvo_norm in alvos_norm:
+        correspondente = next((li for li, t in pares if t == alvo_norm), None)
+        if correspondente:
+            break
 
     if not correspondente:
-        candidatos = [li for li, t in pares if t and (alvo_norm in t or t in alvo_norm)]
+        candidatos = []
+        for li, texto_norm in pares:
+            if texto_norm and any(
+                alvo_norm in texto_norm or texto_norm in alvo_norm
+                for alvo_norm in alvos_norm
+            ):
+                candidatos.append(li)
         if len(candidatos) == 1:
             correspondente = candidatos[0]
         elif len(candidatos) > 1:
-            candidatos.sort(key=lambda li: abs(len(verificar_minuta._sem_acento(li.text)) - len(alvo_norm)))
+            candidatos.sort(
+                key=lambda li: min(
+                    abs(len(verificar_minuta._sem_acento(li.text)) - len(alvo_norm))
+                    for alvo_norm in alvos_norm
+                )
+            )
             correspondente = candidatos[0]
             log(f"   AVISO: '{tipo_texto}' bateu por substring em {len(candidatos)} opcoes (documento {indice}): "
                 f"{[c.text for c in candidatos]} - usando a mais proxima: '{correspondente.text}'.")
 
     return correspondente, visiveis
+
+
+def _focar_campo_tipo_sem_interceptacao(driver, campo):
+    """
+    Centraliza e foca o autocomplete sem clique fisico.
+
+    A barra #navbar-accessibility dos eProcs fica fixa sobre o topo. Um
+    campo levado automaticamente para y~15 pelo WebDriver recebe o clique
+    nessa barra, nao no input (bug reproduzido no TJRJ em 2026-08-04).
+    """
+    driver.execute_script(
+        """
+        arguments[0].scrollIntoView({block: 'center', inline: 'nearest'});
+        arguments[0].focus({preventScroll: true});
+        """,
+        campo,
+    )
+
+
+def _tipo_documento_foi_aplicado(driver, indice, alvos_norm, timeout=4):
+    def _confirmado(d):
+        campos = d.find_elements(By.ID, f"txtTipo_{indice}")
+        if not campos:
+            return False
+        valor_norm = verificar_minuta._sem_acento(
+            (campos[0].get_attribute("value") or "").strip()
+        )
+        return bool(valor_norm) and any(
+            valor_norm == alvo_norm or alvo_norm in valor_norm
+            for alvo_norm in alvos_norm
+        )
+
+    try:
+        WebDriverWait(driver, timeout).until(_confirmado)
+        return True
+    except Exception:
+        return False
 
 
 def _definir_tipo_documento(driver, indice, tipo_texto, timeout=15):
@@ -2241,26 +2498,71 @@ def _definir_tipo_documento(driver, indice, tipo_texto, timeout=15):
     e ajuda o navegador a fechar a lista de vez, em vez de so confiar no
     clique sozinho.
     """
-    alvo_norm = verificar_minuta._sem_acento(tipo_texto)
+    texto_pesquisa, tipos_aceitos = _parametros_pesquisa_tipo_documento(tipo_texto)
+    alvos_norm = tuple(verificar_minuta._sem_acento(t) for t in tipos_aceitos)
 
-    campos_txt_tipo = driver.find_elements(By.ID, f"txtTipo_{indice}")
-    if campos_txt_tipo:
+    # Tres tentativas locais, sempre relendo o campo e a lista do documento
+    # atual. Assim uma interceptacao/DOM recriado nao reinicia toda a etapa
+    # de upload nem repete cegamente o mesmo clique defeituoso.
+    for tentativa in range(1, 4):
+        campos_txt_tipo = driver.find_elements(By.ID, f"txtTipo_{indice}")
+        if not campos_txt_tipo:
+            break
         campo = campos_txt_tipo[0]
-        campo.click()
-        campo.clear()
-        campo.send_keys(tipo_texto)
-        correspondente, visiveis = _escolher_opcao_lista(driver, alvo_norm, tipo_texto, indice, timeout=12)
-        if correspondente:
-            texto_real = correspondente.text
-            driver.execute_script(_JS_CLIQUE_COMPLETO, correspondente)
-            _confirmar_lista_fechou(driver, correspondente, indice, tipo_texto, log)
-            campo.send_keys(Keys.TAB)
-            log(f"   Documento {indice}: Tipo = '{tipo_texto}' (digitado no autocomplete, opcao clicada: '{texto_real}').")
-            return True
-        log(f"   Digitar '{tipo_texto}' no autocomplete nao trouxe sugestao - tentando 'Listar todos'.")
+        try:
+            _focar_campo_tipo_sem_interceptacao(driver, campo)
+            campo.send_keys(Keys.CONTROL, "a")
+            campo.send_keys(Keys.DELETE)
+            campo.send_keys(texto_pesquisa)
+            correspondente, _ = _escolher_opcao_lista(
+                driver, alvos_norm, tipo_texto, indice, timeout=12
+            )
+            if correspondente:
+                texto_real = correspondente.text
+                # Clique sintetico completo: alem de ignorar a navbar fixa,
+                # preserva o mousedown exigido pelo autocomplete do eProc.
+                driver.execute_script(_JS_CLIQUE_COMPLETO, correspondente)
+                _confirmar_lista_fechou(
+                    driver, correspondente, indice, tipo_texto, log
+                )
+                campos_pos = driver.find_elements(By.ID, f"txtTipo_{indice}")
+                if campos_pos:
+                    campos_pos[0].send_keys(Keys.TAB)
+                if _tipo_documento_foi_aplicado(driver, indice, alvos_norm):
+                    log(
+                        f"   Documento {indice}: Tipo = '{texto_real}' "
+                        f"(pesquisa '{texto_pesquisa}', tentativa {tentativa}/3)."
+                    )
+                    return True
+                log(
+                    f"   AVISO: opcao '{texto_real}' foi acionada no documento {indice}, "
+                    f"mas o campo nao confirmou a selecao (tentativa {tentativa}/3)."
+                )
+            else:
+                log(
+                    f"   AVISO: pesquisa '{texto_pesquisa}' nao trouxe um dos tipos "
+                    f"aceitos {list(tipos_aceitos)} no documento {indice} "
+                    f"(tentativa {tentativa}/3)."
+                )
+        except Exception as e:
+            log(
+                f"   AVISO: falha ao pesquisar Tipo do documento {indice} "
+                f"(tentativa {tentativa}/3): {_mensagem_curta(e)}"
+            )
+        try:
+            campo.send_keys(Keys.ESCAPE)
+        except Exception:
+            pass
+
+    log(
+        f"   Digitar '{texto_pesquisa}' no autocomplete nao confirmou o Tipo "
+        "apos 3 tentativas - tentando 'Listar todos'."
+    )
 
     driver.execute_script(f"listarTipos({indice})")
-    correspondente, visiveis = _escolher_opcao_lista(driver, alvo_norm, tipo_texto, indice, timeout=timeout)
+    correspondente, visiveis = _escolher_opcao_lista(
+        driver, alvos_norm, tipo_texto, indice, timeout=timeout
+    )
 
     if not correspondente:
         opcoes_disponiveis = [li.text for li in visiveis]
@@ -2274,17 +2576,24 @@ def _definir_tipo_documento(driver, indice, tipo_texto, timeout=15):
     campos_txt_tipo_pos = driver.find_elements(By.ID, f"txtTipo_{indice}")
     if campos_txt_tipo_pos:
         campos_txt_tipo_pos[0].send_keys(Keys.TAB)
+    if not _tipo_documento_foi_aplicado(driver, indice, alvos_norm):
+        log(
+            f"   AVISO: a opcao '{texto_real}' foi clicada em 'Listar todos', "
+            f"mas o Tipo do documento {indice} nao confirmou o valor."
+        )
+        return False
     log(f"   Documento {indice}: Tipo = '{tipo_texto}' ('Listar todos', opcao clicada: '{texto_real}').")
     return True
 
 
-TIPO_OUTROS_DOCUMENTOS = "Outros Documentos"
+TIPO_OUTROS_DOCUMENTOS = "OUTROS"
 
 
 def _definir_tipo_outros_documentos(driver, indice, nome_arquivo):
     """
     Fallback pra documento sem Tipo especifico conhecido no mapeamento:
-    seleciona 'Outros Documentos' (orientacao confirmada pela Rayane,
+    pesquisa 'OUTROS' e aceita tanto 'OUTROS' (TJRJ) quanto 'Outros
+    Documentos' (TJSP; orientacao confirmada pela Rayane,
     estagiaria do Vitor, via WhatsApp em 2026-07-28 - ex.: 'Prints das
     Plataformas') e preenche a caixa de observacao que aparece com o nome
     do arquivo SEM a extensao.
@@ -2307,6 +2616,7 @@ def _definir_tipo_outros_documentos(driver, indice, nome_arquivo):
     candidatos_id = (
         f"txtObservacao_{indice}",
         f"txtObservacoes_{indice}",
+        f"txtObs_{indice}",
         f"txtDescricaoOutros_{indice}",
         f"txtDescricao_{indice}",
     )
@@ -2316,6 +2626,31 @@ def _definir_tipo_outros_documentos(driver, indice, nome_arquivo):
         if elementos:
             campo_obs = elementos[0]
             break
+
+    # Fallback estrutural mais seguro: o eProc agrupa cada documento num
+    # <fieldset>. O campo que nasce logo abaixo de Tipo e antes de Sigilo e
+    # a Observacao, mesmo quando o tribunal muda ou omite seu id.
+    if not campo_obs:
+        campos_tipo = driver.find_elements(By.ID, f"txtTipo_{indice}")
+        if campos_tipo:
+            try:
+                bloco_documento = campos_tipo[0].find_element(
+                    By.XPATH, "./ancestor::fieldset[1]"
+                )
+                candidatos_bloco = bloco_documento.find_elements(
+                    By.CSS_SELECTOR, "input[type=text], textarea"
+                )
+                campo_obs = next(
+                    (
+                        campo
+                        for campo in candidatos_bloco
+                        if campo.is_displayed()
+                        and campo.get_attribute("id") != f"txtTipo_{indice}"
+                    ),
+                    None,
+                )
+            except Exception:
+                pass
 
     if not campo_obs:
         try:
@@ -2328,18 +2663,38 @@ def _definir_tipo_outros_documentos(driver, indice, nome_arquivo):
         except Exception:
             pass
         depois = [i for i in driver.find_elements(By.CSS_SELECTOR, "input[type=text], textarea") if i.is_displayed()]
-        novos = [i for i in depois if i.get_attribute("id") not in antes]
+        novos = [
+            i
+            for i in depois
+            if i.get_attribute("id") not in antes
+            and i.get_attribute("id") != f"txtTipo_{indice}"
+        ]
         if novos:
             campo_obs = novos[0]
 
     if not campo_obs:
-        log(f"   AVISO: 'Outros Documentos' selecionado (documento {indice}), mas nao achei o campo de observacao - "
+        log(f"   AVISO: Tipo 'OUTROS' selecionado (documento {indice}), mas nao achei o campo de observacao - "
             f"PREENCHER MANUALMENTE com: '{nome_sem_extensao}'.")
         return True  # Tipo foi definido - so a observacao ficou pendente
 
-    campo_obs.clear()
+    driver.execute_script(
+        """
+        arguments[0].scrollIntoView({block: 'center', inline: 'nearest'});
+        arguments[0].focus({preventScroll: true});
+        """,
+        campo_obs,
+    )
+    campo_obs.send_keys(Keys.CONTROL, "a")
+    campo_obs.send_keys(Keys.DELETE)
     campo_obs.send_keys(nome_sem_extensao)
-    log(f"   Documento {indice}: 'Outros Documentos' + observacao = '{nome_sem_extensao}'.")
+    valor_observacao = (campo_obs.get_attribute("value") or "").strip()
+    if valor_observacao != nome_sem_extensao:
+        log(
+            f"   AVISO: Tipo 'OUTROS' aplicado ao documento {indice}, mas a Observacao "
+            f"nao confirmou o nome '{nome_sem_extensao}'."
+        )
+        return False
+    log(f"   Documento {indice}: Tipo 'OUTROS' + observacao = '{nome_sem_extensao}'.")
     return True
 
 
@@ -2359,6 +2714,7 @@ def _aguardar_upload_processado_tratando_alertas(driver, log, timeout=30):
 
     fim = time.time() + timeout
     while True:
+        controle_execucao.verificar_pausa()
         try:
             WebDriverWait(driver, 2).until(EC.presence_of_element_located((By.ID, "txtTipo_1")))
             return
@@ -2519,6 +2875,7 @@ def preencher_etapa5_documentos(driver, dados):
 
     falhas_classificacao = []
     for idx, caminho in enumerate(dados["arquivos_upload"], 1):
+        controle_execucao.verificar_pausa()
         if idx in indices_removidos_por_falha:
             log(f"   Documento {idx} ('{os.path.basename(caminho)}') foi removido por falha no envio - pulando classificacao, seguindo pro proximo.")
             continue
@@ -2526,13 +2883,24 @@ def preencher_etapa5_documentos(driver, dados):
         try:
             tipo = _tipo_documento_para_arquivo(nome_original)
             if not tipo:
-                log(f"'{nome_original}' sem mapeamento conhecido (documento {idx}) - usando fallback 'Outros Documentos' + observacao.")
+                log(f"'{nome_original}' sem mapeamento conhecido (documento {idx}) - usando fallback 'OUTROS' + observacao.")
                 if not _definir_tipo_outros_documentos(driver, idx, nome_original):
-                    falhas_classificacao.append((idx, nome_original, "fallback 'Outros Documentos' tambem falhou"))
+                    falhas_classificacao.append((idx, nome_original, "fallback 'OUTROS' tambem falhou"))
                 _definir_sigilo_documento(driver, idx, log=log)
                 continue
             if not _definir_tipo_documento(driver, idx, tipo):
-                falhas_classificacao.append((idx, nome_original, f"Tipo '{tipo}' nao encontrado na lista do eproc"))
+                log(
+                    f"   AVISO: Tipo especifico '{tipo}' nao existe/nao confirmou para "
+                    f"'{nome_original}' - usando imediatamente o fallback 'OUTROS'."
+                )
+                if not _definir_tipo_outros_documentos(driver, idx, nome_original):
+                    falhas_classificacao.append(
+                        (
+                            idx,
+                            nome_original,
+                            f"Tipo '{tipo}' indisponivel e fallback 'OUTROS' tambem falhou",
+                        )
+                    )
 
             _definir_sigilo_documento(driver, idx, log=log)
         except UnexpectedAlertPresentException:
@@ -2655,7 +3023,18 @@ def _extrair_texto_confirmacao(driver, timeout=60):
     """
     def _achou(d):
         texto = d.find_element(By.TAG_NAME, "body").text
-        return "Processo distribu" in texto and "Processo:" in texto
+        texto_norm = verificar_minuta._sem_acento(texto).upper()
+        tem_numero = bool(RE_NUMERO_PROCESSO.search(texto))
+        tem_confirmacao = any(
+            marcador in texto_norm
+            for marcador in (
+                "PROCESSO DISTRIBUIDO",
+                "PETICAO PROTOCOLADA",
+                "PROTOCOLADO COM SUCESSO",
+                "PROTOCOLO REALIZADO",
+            )
+        )
+        return tem_numero and tem_confirmacao
 
     WebDriverWait(driver, timeout).until(_achou)
     return driver.find_element(By.TAG_NAME, "body").text
@@ -2882,6 +3261,24 @@ def clicar_finalizar(driver):
             )
         except Exception:
             raise RuntimeError("PAROU: nao achei o botao 'Finalizar' (nem id='btnSalvar', nem name='sbmProcessoEtapa4', nem texto 'Finalizar').")
+
+    # Ultima barreira imediatamente antes da acao irreversivel. Se o fluxo
+    # foi retomado/reiniciado no meio e perdeu a auditoria da Localidade,
+    # nao protocola no escuro: exige que a etapa 1 tenha sido observada e
+    # confirmada por esta mesma execucao.
+    localidade_auditada = getattr(
+        driver, "_vitorbot_localidade_judicial_confirmada", None
+    )
+    if not localidade_auditada:
+        raise RuntimeError(
+            "BLOQUEIO DE SEGURANCA: Localidade Judicial nao foi auditada nesta "
+            "execucao. Nao vou protocolar sem reler e confirmar a etapa 1."
+        )
+    _proibir_localidade_eproc_especializada(localidade_auditada)
+    log(
+        "BARREIRA PRE-PROTOCOLO: Localidade Judicial reconfirmada como segura: "
+        f"'{localidade_auditada}'."
+    )
 
     log("Clicando em 'Finalizar' - PROTOCOLANDO A PETICAO...")
     try:

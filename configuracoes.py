@@ -5,6 +5,10 @@ Persistencia das opcoes editaveis pela tela de "Configuracoes" da GUI
 
 1. Nome/numero do contato do WhatsApp que recebe a notificacao automatica
    de "Processo distribuido" (ver eproc_peticionar.notificar_protocolo_via_whatsapp).
+1b. Nome/telefone do contato que recebe os "clientes com pendencias" para
+    conferir - so armazenado aqui por enquanto (campo criado a pedido do
+    usuario em 2026-08-04, mesma DIV/card do contato do WhatsApp acima; sem
+    envio automatico ligado a ele ainda).
 2. Ordem de prioridade de processamento entre eProc/PJe/e-SAJ/Projudi (ou
    "Nenhuma", que ordena a fila inteira so por valor da causa decrescente,
    sem nenhuma nocao de sistema/site) - ver main.py._ordem_final_fila.
@@ -52,6 +56,8 @@ def _padroes():
     return {
         "whatsapp_nome": WHATSAPP_NOME_PADRAO,
         "whatsapp_numero": WHATSAPP_NUMERO_PADRAO,
+        "pendencias_nome": "",
+        "pendencias_numero": "",
         "ordem_sistemas": list(ORDEM_SISTEMAS_PADRAO),
         "ordem_sistemas_ativa": True,
     }

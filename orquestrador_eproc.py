@@ -32,18 +32,50 @@ botao e generica (heuristica por texto, ver clicar_certificado_digital),
 igual ja acontece com XPATH_CAMPO_TOKEN em tj_browser.py. Primeira
 execucao real deve ser acompanhada de perto.
 """
+import datetime
 import os
 import time
+import traceback
 
+import controle_execucao
 import telegram_alertas
 import tj_browser
 import eproc_peticionar
 import pje_peticionar
+import projudi_peticionar
 from selenium.common.exceptions import UnexpectedAlertPresentException
 from selenium.webdriver.common.by import By
 
 _MAIUSCULAS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _MINUSCULAS = "abcdefghijklmnopqrstuvwxyz"
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ARQUIVO_ERROS_DETALHADOS = os.path.join(BASE_DIR, "erros_detalhados.log")
+
+
+def _registrar_traceback_completo(contexto):
+    """
+    Grava o traceback completo da excecao atual (sys.exc_info implicito, so
+    pode ser chamado de dentro de um 'except') em erros_detalhados.log -
+    pedido explicito do usuario 2026-08-05: a mensagem curta que aparece na
+    caixa de decisao ("Message:.", sem linha nem stack) nao basta pra achar
+    a causa raiz sem reconectar ao vivo via CDP toda vez.
+
+    Arquivo SEPARADO de log.txt de proposito: log.txt e reconstruido do
+    zero (sobrescrito) a partir do Memo a cada execucao (ver
+    AutomacaoPeticoesGoogleDrive.salvar_log_txt), entao qualquer coisa
+    escrita nele durante a execucao seria perdida no final. Este arquivo
+    e sempre em modo 'append' (nunca sobrescrito) e nunca passa pelo
+    Memo/log() da GUI - fica so pra leitura posterior via Read/Grep.
+    """
+    try:
+        with open(ARQUIVO_ERROS_DETALHADOS, "a", encoding="utf-8") as f:
+            agora = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            f.write(f"\n{'=' * 70}\n[{agora}] {contexto}\n")
+            f.write(traceback.format_exc())
+            f.write("\n")
+    except Exception:
+        pass
 
 # Heuristica generica (texto contem "certificado", sem distinguir
 # maiuscula/minuscula) pra achar o botao/link que abre a selecao do
@@ -329,12 +361,15 @@ def _resolver_fallback_manualmente(driver, entrada, log, perguntar_fallback):
 
         if decisao == "retry":
             log("'Tentar Novamente' clicado no fallback - relendo a mesma tela; nenhum cliente novo sera aberto.")
+            recuperou, detalhe = _tentar_retomar_tela_atual(driver, entrada, log)
+            log(f"Retomada do fallback atual: {detalhe}", None if recuperou else "ERROR")
             continue
 
         if decisao == "manual":
             log("Aguardando ajuste manual no fallback e clique em 'Voltar para o Robô'...", "ERROR")
             eproc_peticionar.aguardar_retomada_manual(log)
-            log("OK: relendo o mesmo cliente no fallback; nao foi marcado como concluido.")
+            recuperou, detalhe = _tentar_retomar_tela_atual(driver, entrada, log)
+            log(f"Voltar para o Robo no fallback: {detalhe}", None if recuperou else "ERROR")
             continue
 
         # qualquer outra resposta inesperada (ex.: "fallback", que a GUI
@@ -393,9 +428,9 @@ def processar_um_cliente_eproc(driver, entrada, log, perguntar_fallback):
                 etapa_em_execucao = 2
                 if not eproc_peticionar.preencher_etapa2(driver):
                     raise RuntimeError(
-                        f"nao consegui incluir o assunto ('{eproc_peticionar.TEXTO_ASSUNTO}', "
-                        f"'{eproc_peticionar.TEXTO_ASSUNTO_FALLBACK}' nem "
-                        f"'{eproc_peticionar.TEXTO_ASSUNTO_FALLBACK_2}') ou avancar da etapa 2/5"
+                        f"nao consegui incluir o assunto principal "
+                        f"'{eproc_peticionar.TEXTO_ASSUNTO}' nem o fallback "
+                        f"'{eproc_peticionar.TEXTO_ASSUNTO_FALLBACK}', ou avancar da etapa 2/5"
                     )
                 falhas_automaticas = 0
 
@@ -566,6 +601,7 @@ def processar_fila_eproc(fila_eproc, driver_holder, log, perguntar_fallback, ao_
     falhas = []
 
     for idx, entrada in enumerate(fila_eproc, 1):
+        controle_execucao.verificar_pausa()
         dados = entrada["dados"]
         nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
         tj_sigla = f"TJ{entrada['uf']}"
@@ -618,26 +654,112 @@ def processar_fila_eproc(fila_eproc, driver_holder, log, perguntar_fallback, ao_
     return falhas, False
 
 
+def _registrar_conclusao_esaj(driver, dados, log):
+    """Confirma tela final, envia WhatsApp e cria PROTOCOLADO.txt."""
+    resultado = eproc_peticionar.notificar_protocolo_via_whatsapp(driver, dados)
+    if not resultado:
+        return False, "protocolo enviado, mas a tela final/número do processo não foi reconhecida"
+
+    mensagem, whatsapp_ok = resultado
+    telegram_alertas.enviar_alerta(mensagem, log=log)
+    if not whatsapp_ok:
+        return False, "processo protocolado, mas o WhatsApp não confirmou o envio"
+
+    caminho = os.path.join(
+        dados["pasta_cliente"], eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO
+    )
+    with open(caminho, "w", encoding="utf-8") as arquivo:
+        arquivo.write(
+            f"Processado em {time.strftime('%Y-%m-%d %H:%M:%S')} - "
+            f"TJ{dados['uf']} - protocolado (e-SAJ)\n"
+        )
+    if not os.path.exists(caminho):
+        return False, "WhatsApp enviado, mas PROTOCOLADO.txt não foi confirmado no disco"
+    log(f"OK: '{eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO}' criado após protocolo e-SAJ confirmado.")
+    return True, "protocolo confirmado, WhatsApp enviado e PROTOCOLADO.txt criado"
+
+
+def _executar_esaj_ponta_a_ponta(driver, entrada, log):
+    """Máquina única e idempotente para qualquer tribunal e-SAJ."""
+    dados = entrada["dados"]
+    nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
+    dados.setdefault("nome_autor", nome_cliente)
+
+    caminho_protocolado = os.path.join(
+        dados["pasta_cliente"], eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO
+    )
+    if os.path.exists(caminho_protocolado):
+        return True, "PROTOCOLADO.txt já existe; não repetirei nenhuma etapa nem o protocolo"
+
+    if not tj_browser.protocolo_esaj_confirmado(driver):
+        tj_browser.enviar_e_classificar_documentos_esaj(
+            driver, dados["pasta_cliente"], log=log
+        )
+        tj_browser.desativar_sugestoes_preenchimento_esaj(driver, log=log)
+
+        if tj_browser.dados_processo_esaj_ja_preenchidos(driver, dados):
+            log("  OK: Dados para o Processo já estão salvos; não vou refazer os combos.")
+        else:
+            tj_browser.preencher_dados_processo_esaj(driver, dados, log=log)
+
+        for tentativa_protocolo in range(1, 4):
+            tj_browser.adicionar_autor_esaj(driver, dados, log=log)
+            tj_browser.adicionar_reus_esaj(driver, dados, log=log)
+            tj_browser.validar_partes_esaj_sem_erros(driver, dados, log=log)
+            tj_browser.garantir_distribuicao_custas_esaj(driver, log=log)
+
+            try:
+                tj_browser.clicar_protocolar_esaj(driver, log=log, timeout=30)
+                tj_browser.confirmar_envio_peticao_esaj(
+                    driver, log=log, timeout=30
+                )
+                break
+            except tj_browser.ErroCadastroPartesEsaj as e:
+                log(
+                    f"  AVISO: e-SAJ recusou o protocolo por erro nas partes "
+                    f"(tentativa {tentativa_protocolo}/3): {e}. "
+                    "Vou reler os cards, corrigir e tentar novamente.",
+                    "ERROR",
+                )
+                if tentativa_protocolo == 3:
+                    raise
+
+    return _registrar_conclusao_esaj(driver, dados, log)
+
+
 def _processar_cliente_esaj(driver, entrada, log):
     """
     Unico sistema da fila "outros" ja treinado e validado ao vivo (ver
     tj_browser.logar_e_criar_peticao_inicial_esaj/enviar_e_classificar_documentos_esaj
     e memoria de projeto 'pin-certificado-automatico'): login por
     certificado+PIN automatico, cria a Peticao Inicial de 1o Grau, envia e
-    classifica os documentos da pasta do cliente. Para ai de proposito -
-    a automacao NUNCA clica em Protocolar, entao nao ha bloqueio/dialogo
-    aqui (diferente do eProc): so deixa a peticao pronta pra revisao e
-    segue pro proximo cliente da fila.
+    classifica os documentos da pasta do cliente, preenche Dados do
+    Processo/Partes e PROTOCOLA sozinho (ver
+    _executar_esaj_ponta_a_ponta/tj_browser.clicar_protocolar_esaj +
+    confirmar_envio_peticao_esaj), sem bloqueio/dialogo por cliente
+    (diferente do eProc/PJe/Projudi) - decisao confirmada explicitamente
+    pelo usuario em 2026-08-05 (fluxo e-SAJ ja testado/validado ao vivo o
+    suficiente pra rodar ponta a ponta sem pausa). Em caso de sucesso,
+    ja manda o WhatsApp de "Processo distribuído" e cria PROTOCOLADO.txt
+    sozinho (_registrar_conclusao_esaj) antes de seguir pro proximo
+    cliente da fila.
     """
     dados = entrada["dados"]
     nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
     try:
-        tj_browser.logar_e_criar_peticao_inicial_esaj(
-            driver, entrada["url"], tj_browser.NOME_CERTIFICADO_PADRAO, log=log
-        )
-        tj_browser.enviar_e_classificar_documentos_esaj(driver, dados["pasta_cliente"], log=log)
-        log(f"  OK: peticao inicial do e-SAJ pronta para '{nome_cliente}' - revisar e protocolar manualmente.")
-        return True, None
+        if tj_browser.peticao_esaj_aberta_corresponde_a_pasta(driver, dados["pasta_cliente"]):
+            log(
+                f"  OK: a peticao e-SAJ aberta corresponde a '{nome_cliente}' - "
+                "retomando a tela atual sem criar outra peticao."
+            )
+        else:
+            tj_browser.logar_e_criar_peticao_inicial_esaj(
+                driver, entrada["url"], tj_browser.NOME_CERTIFICADO_PADRAO, log=log
+            )
+        sucesso, detalhe = _executar_esaj_ponta_a_ponta(driver, entrada, log)
+        if sucesso:
+            log(f"  OK: e-SAJ concluído de ponta a ponta para '{nome_cliente}': {detalhe}.")
+        return sucesso, detalhe
     except Exception as e:
         detalhe = eproc_peticionar._mensagem_curta(e)
         log(
@@ -646,6 +768,153 @@ def _processar_cliente_esaj(driver, entrada, log):
             "ERROR",
         )
         return False, detalhe
+
+
+def _tentar_retomar_esaj_atual(driver, entrada, log):
+    """Relê a tela e continua o mesmo e-SAJ até o protocolo."""
+    url = (driver.current_url or "").lower()
+    if (
+        "/petpg/peticoes/inicial/" not in url
+        and not tj_browser.protocolo_esaj_confirmado(driver)
+    ):
+        return False, (
+            "a tela atual nao e o formulario de Peticao Inicial do e-SAJ; "
+            "nenhum documento foi reenviado"
+        )
+    try:
+        return _executar_esaj_ponta_a_ponta(driver, entrada, log)
+    except Exception as e:
+        return False, eproc_peticionar._mensagem_curta(e)
+
+
+def _nome_arquivo_aparece_na_tela_pje(driver, caminho):
+    """Compara o nome original e o sanitizado com o HTML atual do PJe."""
+    nome = os.path.basename(caminho)
+    candidatos = {nome, eproc_peticionar._nome_sanitizado(nome)}
+    html = pje_peticionar.verificar_minuta._sem_acento(driver.page_source or "").upper()
+    return any(
+        pje_peticionar.verificar_minuta._sem_acento(candidato).upper() in html
+        for candidato in candidatos
+    )
+
+
+def _continuar_pje_da_etapa_atual(driver, entrada, log, tutela_liminar):
+    """Executa o restante do wizard a partir da tela que realmente existe.
+
+    Cada volta do loop relê URL + aba ativa. Assim, se o usuario avancar
+    manualmente enquanto o robo esta parado, a retomada pula imediatamente
+    para a nova etapa e nunca volta aos combos da pagina anterior.
+    """
+    dados = entrada["dados"]
+    arquivos = dados["arquivos_upload"]
+    caminho_minuta, caminhos_anexos = arquivos[0], arquivos[1:]
+
+    for _ in range(12):
+        etapa = pje_peticionar.detectar_etapa_processo(driver)
+        log(f"  PJe: tela atual observada antes da acao: {etapa} ({driver.current_url})")
+
+        if etapa == "dados_iniciais":
+            pje_peticionar.preencher_dados_iniciais(
+                driver,
+                materia_texto=pje_peticionar.MATERIA_PADRAO_LUDOPATIA,
+                jurisdicao_texto=dados["cidade"],
+                classe_texto=pje_peticionar.CLASSE_PADRAO_LUDOPATIA,
+                uf=entrada["uf"],
+                log=log,
+            )
+            continue
+
+        if etapa == "assuntos":
+            if pje_peticionar.assunto_associado_ja_existe(driver):
+                log("  OK: a tela ja possui assunto associado; respeitando o preenchimento existente e seguindo.")
+            elif not pje_peticionar.buscar_e_incluir_assunto_ludopatia(driver, log=log):
+                raise RuntimeError(
+                    "nao consegui incluir nenhum assunto de Jogo/Aposta (tentei varios termos de busca)"
+                )
+            pje_peticionar._clicar_aba_processo(driver, "PARTES", log=log)
+            continue
+
+        if etapa == "partes":
+            # Retomada especifica do modal alternativo visto no TJPA.
+            if pje_peticionar.modal_pesquisa_endereco_aberto(driver):
+                ok = pje_peticionar._adicionar_endereco_via_modal_pesquisa(
+                    driver,
+                    dados.get("cep_autor"),
+                    dados.get("numero_endereco_autor"),
+                    dados.get("bairro"),
+                    dados.get("logradouro"),
+                    log,
+                )
+                if not ok:
+                    raise RuntimeError("modal de endereco continuou sem confirmar a inclusao")
+                pje_peticionar.finalizar_cadastro_parte(driver, log=log)
+
+            if pje_peticionar.documento_ja_vinculado_nas_partes(driver, dados["cpf_autor"]):
+                log(f"  OK: autor CPF {dados['cpf_autor']} ja esta vinculado; nao vou duplica-lo.")
+            else:
+                pje_peticionar.adicionar_autor_completo(driver, dados, log=log)
+
+            for cnpj in dados["cnpjs_reus"]:
+                if pje_peticionar.documento_ja_vinculado_nas_partes(driver, cnpj):
+                    log(f"  OK: reu CNPJ {cnpj} ja esta vinculado; nao vou duplica-lo.")
+                    continue
+                pje_peticionar.adicionar_reu_pessoa_juridica(
+                    driver, pje_peticionar.TIPO_PARTE_REU_PADRAO, cnpj, log=log
+                )
+
+            pje_peticionar._clicar_aba_processo(driver, "CARACTERÍSTICAS", log=log)
+            continue
+
+        if etapa == "caracteristicas":
+            pje_peticionar.preencher_caracteristicas(
+                driver, dados["valor_causa"], tutela_liminar=tutela_liminar, log=log
+            )
+            log("  Pausa de 25s antes de Documentos (servidor do PJe fica instavel com AJAX rapido demais em sequencia).")
+            time.sleep(25)
+            pje_peticionar._clicar_aba_processo(
+                driver, "INCLUIR PETIÇÕES E DOCUMENTOS", log=log
+            )
+            continue
+
+        if etapa == "documentos":
+            if _nome_arquivo_aparece_na_tela_pje(driver, caminho_minuta):
+                log("  OK: Peticao Inicial ja aparece na tela; nao vou envia-la novamente.")
+            else:
+                pje_peticionar.incluir_peticao_inicial_pdf(driver, caminho_minuta, log=log)
+
+            if caminhos_anexos:
+                selects_existentes = driver.find_elements(
+                    By.CSS_SELECTOR, "select[id$=':tipoDoc']"
+                )
+                if not selects_existentes:
+                    pje_peticionar.incluir_anexos(driver, caminhos_anexos, log=log)
+                elif len(selects_existentes) != len(caminhos_anexos):
+                    raise RuntimeError(
+                        f"PAROU: a tela ja tem {len(selects_existentes)} anexos, mas o cliente possui "
+                        f"{len(caminhos_anexos)}. Nao vou reenviar nem duplicar arquivos; conferir manualmente."
+                    )
+                else:
+                    log(f"  OK: os {len(caminhos_anexos)} anexos ja aparecem na tela; nao vou envia-los novamente.")
+                pje_peticionar.classificar_anexos(
+                    driver, [os.path.basename(c) for c in caminhos_anexos], log=log
+                )
+            pje_peticionar.assinar_documentos(driver, log=log)
+            return True, "documentos classificados, todos sigilosos e botao ASSINAR DOCUMENTO(S) clicado"
+
+        if etapa == "protocolar":
+            return True, "tela Protocolar Inicial ja aberta; etapas anteriores preservadas"
+
+        if etapa in {"quadro_avisos", "painel", "fora_wizard"}:
+            pje_peticionar.abrir_novo_processo(
+                driver, entrada["url"], uf=entrada.get("uf"), log=log
+            )
+            continue
+
+        raise RuntimeError(
+            f"estado atual do PJe nao identificado com seguranca: {driver.current_url}"
+        )
+
+    raise RuntimeError("PAROU: o PJe mudou de tela repetidamente sem chegar a Documentos")
 
 
 def _processar_cliente_pje(driver, entrada, log):
@@ -665,19 +934,11 @@ def _processar_cliente_pje(driver, entrada, log):
     outro municipio) - nesse caso cai no except abaixo e deixa a pagina
     aberta pra conclusao manual, nunca trava nem adivinha.
 
-    PARA DE PROPOSITO antes de Assinar Documentos/Protocolar (mesma
-    filosofia do e-SAJ - ver _processar_cliente_esaj, mais conservadora
-    que o eproc que protocola sozinho na fila): NUNCA clica em 'Assinar
-    documento(s)' automaticamente (essa acao depende do PJe Office, um app
-    desktop local com janela nativa de PIN propria - o clique via Selenium
-    NUNCA foi confirmado funcionando de ponta a ponta, so o clique MANUAL
-    do usuario funcionou no teste de hoje - ver
-    pje_peticionar.assinar_documentos) nem em 'Protocolar' (a tela pode
-    exigir resolver um conflito de competencia, decisao humana - ver
-    pje_peticionar.resolver_conflito_competencia). Deixa a peticao pronta
-    com Dados Iniciais/Assuntos/Partes/Caracteristicas/Documentos
-    preenchidos, pro advogado assinar (PJe Office) e protocolar
-    manualmente.
+    Depois de preencher Documentos, confirma tipos + sigilo e clica em
+    'ASSINAR DOCUMENTO(S)' automaticamente. O usuario ainda informa o PIN
+    na janela nativa do PJe Office. Continua parando antes de Protocolar,
+    pois essa tela pode exigir resolver conflito de competencia, decisao
+    humana (ver pje_peticionar.resolver_conflito_competencia).
 
     'tutela_liminar' e inferida pelo marcador '[REG]' no nome da pasta do
     cliente (ver memoria 'reg_acordo_checkbox_rule' - bet regulamentada
@@ -702,60 +963,15 @@ def _processar_cliente_pje(driver, entrada, log):
         "CONFERIR contra o texto da minuta antes de assinar/protocolar.")
 
     try:
-        pje_peticionar.abrir_novo_processo(
-            driver, entrada["url"], uf=entrada.get("uf"), log=log
+        sucesso, detalhe = _continuar_pje_da_etapa_atual(
+            driver, entrada, log, tutela_liminar=tutela_liminar
         )
-
-        pje_peticionar.preencher_dados_iniciais(
-            driver,
-            materia_texto=pje_peticionar.MATERIA_PADRAO_LUDOPATIA,
-            jurisdicao_texto=dados["cidade"],
-            classe_texto=pje_peticionar.CLASSE_PADRAO_LUDOPATIA,
-            uf=entrada["uf"],
-            log=log,
-        )
-
-        # Tenta VARIOS termos de busca (Dano material -> Jogo e aposta ->
-        # Jogo) antes de desistir - a arvore de Assuntos varia por
-        # tribunal, nunca trava na 1a tentativa (pedido explicito do
-        # usuario 2026-08-03, ver pje_peticionar.buscar_e_incluir_assunto_ludopatia).
-        if not pje_peticionar.buscar_e_incluir_assunto_ludopatia(driver, log=log):
-            raise RuntimeError("nao consegui incluir nenhum assunto de Jogo/Aposta (tentei varios termos de busca)")
-
-        pje_peticionar.adicionar_autor_completo(driver, dados, log=log)
-
-        for cnpj in dados["cnpjs_reus"]:
-            pje_peticionar.adicionar_reu_pessoa_juridica(driver, pje_peticionar.TIPO_PARTE_REU_PADRAO, cnpj, log=log)
-
-        pje_peticionar.preencher_caracteristicas(driver, dados["valor_causa"], tutela_liminar=tutela_liminar, log=log)
-
-        # MISTERIO RESOLVIDO AO VIVO 2026-08-03: o crash "Unhandled or
-        # Wrapper Exception" que aparecia em pontos DIFERENTES a cada
-        # execucao (Peticao Inicial, Anexos, ou so na classificacao) nao
-        # era um bug de codigo - era o servidor do PJe-TJBA ficando
-        # instavel apos uma sequencia MUITO rapida e ininterrupta de AJAX
-        # ao longo de varias abas seguidas (Dados Iniciais->Assunto->
-        # Partes->2 Reus->Caracteristicas, tudo em ~1 minuto). O caso
-        # original do Gilson (feito manualmente, ritmo humano) nunca bateu
-        # nisso; testes ao vivo confirmaram que dar um respiro real aqui
-        # (nao so os poucos segundos que ja existiam entre acoes
-        # individuais) resolve de vez - ver memoria de projeto
-        # 'pje_tjba_aprendizado'.
-        log("  Pausa de 25s antes de Documentos (servidor do PJe fica instavel com AJAX rapido demais em sequencia).")
-        time.sleep(25)
-
-        arquivos = dados["arquivos_upload"]
-        caminho_minuta, caminhos_anexos = arquivos[0], arquivos[1:]
-        pje_peticionar.incluir_peticao_inicial_pdf(driver, caminho_minuta, log=log)
-        if caminhos_anexos:
-            pje_peticionar.incluir_anexos(driver, caminhos_anexos, log=log)
-            pje_peticionar.classificar_anexos(driver, [os.path.basename(c) for c in caminhos_anexos], log=log)
 
         log(
-            f"  OK: peticao do PJe pronta para '{nome_cliente}' - assinar (PJe Office, com o usuario preenchendo "
-            "o PIN) e protocolar manualmente (a automacao nunca faz isso sozinha)."
+            f"  OK: documentos do PJe preparados para '{nome_cliente}' e botao de assinatura acionado - "
+            "o usuario deve informar o PIN no PJe Office e protocolar manualmente."
         )
-        return True, None
+        return sucesso, detalhe
     except Exception as e:
         detalhe = eproc_peticionar._mensagem_curta(e)
         log(
@@ -786,6 +1002,42 @@ def _bloquear_ate_decisao(
     Retorna False se o usuario escolheu "sair" (quem chama deve parar TODO
     o processamento dos demais tribunais, nao so este cliente).
     """
+    def _reler_e_atualizar_pergunta(origem):
+        """Unica porta de retomada para Retry e Voltar para o Robo."""
+        if not ao_retomar:
+            detalhe = (
+                f"{sistema}: a tela atual foi relida, mas este fluxo nao recebeu "
+                "um executor de retomada"
+            )
+            log(detalhe, "ERROR")
+            return (
+                f"{detalhe}.\n\nA tela foi mantida e o cliente continua bloqueando a fila."
+            )
+        try:
+            recuperou, detalhe = ao_retomar()
+            log(
+                f"{origem} do cliente atual: {detalhe}",
+                None if recuperou else "ERROR",
+            )
+            if recuperou:
+                return (
+                    f"A tela atual de '{nome_cliente}' foi relida e a automacao continuou: {detalhe}.\n\n"
+                    "Revise/protocole o cliente atual. Ele continua bloqueando a fila; somente "
+                    "'Proximo Cliente' autoriza abrir o seguinte."
+                )
+            return (
+                f"A tela atual de '{nome_cliente}' foi relida, mas ainda nao foi possivel concluir: "
+                f"{detalhe}.\n\nNenhum cliente novo foi aberto. Voce pode tentar novamente, "
+                "resolver manualmente, avancar explicitamente ou sair."
+            )
+        except Exception as e:
+            detalhe = eproc_peticionar._mensagem_curta(e)
+            log(f"{origem} permaneceu no cliente atual: {detalhe}", "ERROR")
+            return (
+                f"A tela atual de '{nome_cliente}' foi relida, mas a continuacao encontrou outro erro: "
+                f"{detalhe}.\n\nA tela foi mantida e nenhum cliente novo foi aberto."
+            )
+
     while True:
         decisao = perguntar_fallback(
             pergunta, tem_fallback=False, nome_fallback="__PROXIMO__"
@@ -803,17 +1055,7 @@ def _bloquear_ate_decisao(
             return True
         if decisao == "retry":
             log(f"'Tentar Novamente' clicado para '{nome_cliente}' - relendo a tela atual.")
-            if ao_retomar:
-                try:
-                    recuperou, detalhe = ao_retomar()
-                    log(f"Retentativa no cliente atual: {detalhe}", None if recuperou else "ERROR")
-                except Exception as e:
-                    log(
-                        f"Retentativa permaneceu no cliente atual: {eproc_peticionar._mensagem_curta(e)}",
-                        "ERROR",
-                    )
-            else:
-                log("Este sistema ainda nao tem retomada automatica segura; tela mantida para nova decisao.", "ERROR")
+            pergunta = _reler_e_atualizar_pergunta("Retentativa")
             continue
         if decisao == "manual":
             log(
@@ -822,15 +1064,7 @@ def _bloquear_ate_decisao(
                 "ERROR",
             )
             eproc_peticionar.aguardar_retomada_manual(log)
-            if ao_retomar:
-                try:
-                    recuperou, detalhe = ao_retomar()
-                    log(f"Retomada do cliente atual: {detalhe}", None if recuperou else "ERROR")
-                except Exception as e:
-                    log(
-                        f"Retomada permaneceu no cliente atual: {eproc_peticionar._mensagem_curta(e)}",
-                        "ERROR",
-                    )
+            pergunta = _reler_e_atualizar_pergunta("Voltar para o Robo")
             continue
         # qualquer outra resposta inesperada - pergunta de novo
 
@@ -857,44 +1091,124 @@ def _resolver_sistema_nao_treinado(driver, entrada, log, perguntar_fallback, ao_
         "esse sistema sozinha - o preenchimento a partir daqui e manual.\n\n"
         "Deseja resolver manualmente (avisar quando terminar), pular este cliente ou sair?"
     )
-    return _bloquear_ate_decisao(pergunta, nome_cliente, sistema, log, perguntar_fallback, ao_concluir_cliente)
+    return _bloquear_ate_decisao(
+        pergunta,
+        nome_cliente,
+        sistema,
+        log,
+        perguntar_fallback,
+        ao_concluir_cliente,
+        ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log),
+    )
 
 
 def _tentar_retomar_pje_atual(driver, entrada, log):
-    """Retoma somente estados PJe conhecidos e seguros, sem criar duplicata."""
-    dados = entrada["dados"]
-    url = driver.current_url
+    """Rele a tela atual e retoma o MESMO processo a partir daquela etapa."""
+    etapa = pje_peticionar.detectar_etapa_processo(driver)
+    log(f"  RETOMADA PJe: etapa observada antes de qualquer acao: {etapa} ({driver.current_url})")
 
-    # TJMA: falhou na cascata antes de clicar Incluir/criar o processo.
-    # Reexecutar o fluxo e seguro porque ainda nao existe idProcesso.
-    if "Processo/cadastrar.seam" in url and "Processo/update.seam" not in url:
-        sucesso, detalhe = _processar_cliente_pje(driver, entrada, log)
-        return sucesso, detalhe or "fluxo PJe retomado desde Dados Iniciais"
-
-    # TJPA: falhou dentro do modal de pesquisa de endereco do autor. Retoma
-    # exatamente o modal aberto, inclui o endereco e vincula o autor; nao
-    # reinicia Dados Iniciais/Assunto e nao duplica processo ou parte.
-    modal_endereco = driver.find_elements(
-        By.XPATH,
-        "//div[contains(@id,'mpSelecionadorFrom')]//*[contains(normalize-space(.),'PESQUISAR ENDEREÇO')]",
-    )
-    if any(e.is_displayed() for e in modal_endereco):
-        ok = pje_peticionar._adicionar_endereco_via_modal_pesquisa(
-            driver,
-            dados.get("cep_autor"),
-            dados.get("numero_endereco_autor"),
-            dados.get("bairro"),
-            dados.get("logradouro"),
-            log,
+    etapas_seguras = {
+        "quadro_avisos", "painel", "dados_iniciais", "assuntos", "partes",
+        "caracteristicas", "documentos", "protocolar",
+    }
+    if etapa not in etapas_seguras:
+        return False, (
+            f"tela atual classificada como '{etapa}'; nenhuma acao foi feita e "
+            "o cliente continua bloqueando a fila"
         )
-        if not ok:
-            return False, "modal de endereço continuou sem confirmar a inclusão"
-        pje_peticionar.finalizar_cadastro_parte(driver, log=log)
-        return True, "endereço do autor incluído e autor vinculado; cliente permanece aberto para continuar/revisar"
+
+    sucesso, detalhe = _processar_cliente_pje(driver, entrada, log)
+    return sucesso, detalhe or f"fluxo PJe retomado a partir de '{etapa}'"
+
+
+def _tentar_retomar_tela_atual(driver, entrada, log):
+    """Despacha a retomada SEMPRE pelo conteudo/URL que existem agora.
+
+    Esta e a regra comum a qualquer tribunal. O sistema salvo na fila e
+    apenas informativo; a decisao principal vem da tela atual, pois o usuario
+    pode ter navegado manualmente para outra etapa ou para um fallback.
+    """
+    url = driver.current_url or ""
+    url_lower = url.lower()
+    titulo = driver.title or ""
+    sistema_fila = (entrada.get("sistema") or entrada.get("site_label") or "").lower()
+    log(
+        f"  OBSERVADOR UNIVERSAL: lendo tela atual antes de retomar: "
+        f"titulo='{titulo}', url='{url}'."
+    )
+
+    if "/petpg/peticoes/inicial/" in url_lower or "e-saj" in titulo.lower():
+        return _tentar_retomar_esaj_atual(driver, entrada, log)
+
+    if "/pje/" in url_lower:
+        etapa = pje_peticionar.detectar_etapa_processo(driver)
+        if etapa == "fora_wizard":
+            return False, (
+                f"PJe relido na tela '{titulo}', fora do wizard de Cadastro; "
+                "nenhuma etapa anterior foi repetida"
+            )
+        return _tentar_retomar_pje_atual(driver, entrada, log)
+
+    if "projudi" in url_lower:
+        try:
+            projudi_peticionar.entrar_por_certificado_e_aguardar(driver, log)
+            projudi_peticionar.preencher_ate_final_da_etapa_4(driver, entrada["dados"], log)
+            return True, (
+                "Projudi retomado pela tela atual; autor e todos os reus foram validados. "
+                "Permaneceu na etapa 4, sem clicar em Proximo Passo"
+            )
+        except Exception as exc:
+            # Pedido explicito do usuario 2026-08-05: a mensagem curta
+            # ("Message:.") que aparece na caixa de decisao nao tem
+            # informacao suficiente pra achar a causa raiz sem reconectar ao
+            # vivo via CDP toda vez. Traceback completo vai SO pro arquivo
+            # dedicado (nunca pro Memo/log.txt) - ver _registrar_traceback_completo.
+            _registrar_traceback_completo(f"Retomada do Projudi para '{entrada.get('dados', {}).get('pasta_cliente', '?')}'")
+            log(f"  AVISO: traceback completo desta falha gravado em '{ARQUIVO_ERROS_DETALHADOS}'.")
+            return False, (
+                "Projudi releu a tela atual e permaneceu no mesmo cliente: "
+                f"{eproc_peticionar._mensagem_curta(exc)}"
+            )
+
+    if "eproc" in url_lower:
+        etapa = eproc_peticionar.detectar_etapa_atual(driver)
+        return False, (
+            f"eProc relido na etapa {etapa or 'nao identificada'}; o fluxo eProc usa "
+            "sua propria maquina de estados e nao repetiu a etapa anterior"
+        )
+
+    # Somente se a URL nao identificou o portal, usa o catalogo da fila como
+    # fallback. Isso evita tratar um Projudi fallback como eProc so porque o
+    # cliente nasceu na fila do eProc.
+    if sistema_fila == "pje":
+        return False, f"PJe relido fora de uma URL reconhecida: titulo='{titulo}', url='{url}'"
+    if "projudi" in sistema_fila or "pjd" in sistema_fila:
+        try:
+            projudi_peticionar.entrar_por_certificado_e_aguardar(driver, log)
+            projudi_peticionar.preencher_ate_final_da_etapa_4(driver, entrada["dados"], log)
+            return True, (
+                "Projudi retomado pela tela atual; autor e todos os reus foram validados. "
+                "Permaneceu na etapa 4, sem clicar em Proximo Passo"
+            )
+        except Exception as exc:
+            # Pedido explicito do usuario 2026-08-05: a mensagem curta
+            # ("Message:.") que aparece na caixa de decisao nao tem
+            # informacao suficiente pra achar a causa raiz sem reconectar ao
+            # vivo via CDP toda vez. Traceback completo vai SO pro arquivo
+            # dedicado (nunca pro Memo/log.txt) - ver _registrar_traceback_completo.
+            _registrar_traceback_completo(f"Retomada do Projudi para '{entrada.get('dados', {}).get('pasta_cliente', '?')}'")
+            log(f"  AVISO: traceback completo desta falha gravado em '{ARQUIVO_ERROS_DETALHADOS}'.")
+            return False, (
+                "Projudi releu a tela atual e permaneceu no mesmo cliente: "
+                f"{eproc_peticionar._mensagem_curta(exc)}"
+            )
+    if sistema_fila == "eproc":
+        etapa = eproc_peticionar.detectar_etapa_atual(driver)
+        return False, f"eProc relido na etapa {etapa or 'nao identificada'}; nenhuma etapa anterior foi repetida"
 
     return False, (
-        "estado atual do PJe ainda não possui retomada automática segura; "
-        "nenhuma tela nova foi aberta e o cliente continua bloqueando a fila"
+        f"tela relida, mas o sistema nao foi reconhecido: titulo='{titulo}', url='{url}'. "
+        "Nenhuma acao anterior foi repetida"
     )
 
 
@@ -936,7 +1250,7 @@ def _confirmar_avanco_pje(driver, entrada, log, perguntar_fallback, sucesso, det
         log,
         perguntar_fallback,
         ao_concluir_cliente,
-        ao_retomar=lambda: _tentar_retomar_pje_atual(driver, entrada, log),
+        ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log),
     )
 
 
@@ -971,6 +1285,7 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
     driver = driver_holder["driver"]
 
     for idx, entrada in enumerate(fila_outros, 1):
+        controle_execucao.verificar_pausa()
         dados = entrada["dados"]
         nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
         log(f"  [{idx}/{len(fila_outros)}] Abrindo aba para '{nome_cliente}' (TJ{entrada['uf']}, {entrada['site_label']})...")
@@ -980,8 +1295,10 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
 
         if entrada.get("sistema") == "e-saj":
             sucesso_esaj, detalhe_esaj = _processar_cliente_esaj(driver, entrada, log)
+            if sucesso_esaj and ao_concluir_cliente:
+                ao_concluir_cliente(nome_cliente)
             pergunta_esaj = (
-                f"Peticao do e-SAJ preparada para '{nome_cliente}'. Revise e protocole nessa aba."
+                f"Peticao do e-SAJ protocolada para '{nome_cliente}'. WhatsApp e PROTOCOLADO.txt confirmados."
                 if sucesso_esaj else
                 f"Falha no e-SAJ para '{nome_cliente}': {detalhe_esaj}. A aba permanece aberta."
             )
@@ -990,7 +1307,13 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
                 "Somente 'Próximo Cliente' autoriza abrir o seguinte."
             )
             if not _bloquear_ate_decisao(
-                pergunta_esaj, nome_cliente, "e-SAJ", log, perguntar_fallback, ao_concluir_cliente
+                pergunta_esaj,
+                nome_cliente,
+                "e-SAJ",
+                log,
+                perguntar_fallback,
+                ao_concluir_cliente,
+                ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log),
             ):
                 return True
             continue
@@ -1039,6 +1362,42 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
             continue
 
         _fechar_alerta_se_houver(driver, log)
+
+        if (entrada.get("sistema") or "").strip().lower() in ("projudi", "pjd"):
+            try:
+                projudi_peticionar.entrar_por_certificado_e_aguardar(driver, log)
+                projudi_peticionar.preencher_ate_final_da_etapa_4(driver, dados, log)
+                sucesso_projudi = True
+                detalhe_projudi = (
+                    f"Autor e {len(dados.get('cnpjs_reus') or [])} reus validados; "
+                    "a tela permaneceu na etapa 4"
+                )
+            except Exception as exc:
+                sucesso_projudi = False
+                detalhe_projudi = eproc_peticionar._mensagem_curta(exc)
+                _registrar_traceback_completo(f"Primeira tentativa do Projudi para '{nome_cliente}'")
+                log(f"  AVISO: traceback completo desta falha gravado em '{ARQUIVO_ERROS_DETALHADOS}'.")
+
+            pergunta_projudi = (
+                f"Etapa 4 do Projudi preparada para '{nome_cliente}': {detalhe_projudi}."
+                if sucesso_projudi else
+                f"O Projudi parou com segurança para '{nome_cliente}': {detalhe_projudi}."
+            )
+            pergunta_projudi += (
+                "\n\nA tela permanece neste cliente. 'Tentar Novamente' relê a etapa atual; "
+                "somente 'Próximo Cliente' autoriza abrir o seguinte."
+            )
+            if not _bloquear_ate_decisao(
+                pergunta_projudi,
+                nome_cliente,
+                "Projudi",
+                log,
+                perguntar_fallback,
+                ao_concluir_cliente,
+                ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log),
+            ):
+                return True
+            continue
 
         if not _resolver_sistema_nao_treinado(driver, entrada, log, perguntar_fallback, ao_concluir_cliente):
             return True

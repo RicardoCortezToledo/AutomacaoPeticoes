@@ -17,6 +17,14 @@ UFS_VALIDAS = {
     "SP", "SE", "TO",
 }
 
+
+def cep_com_final_000(cep):
+    """Troca os 3 últimos dígitos por 000 para consulta em bases antigas."""
+    digitos = re.sub(r"\D", "", cep or "")
+    if len(digitos) != 8 or digitos.endswith("000"):
+        return None
+    return f"{digitos[:5]}-000"
+
 # Nome do estado por extenso -> sigla (chaves ja sem acento/maiusculo) - ver
 # _extrair_cidade_uf_extenso. Algumas minutas escrevem "Cidade — Maranhão"
 # em vez de "Cidade — MA" (confirmado ao vivo: minuta do Marcio Pinto
@@ -174,9 +182,33 @@ RE_ESTADO_CIVIL_SEGMENTO = re.compile(r"^(?:" + "|".join(_ESTADOS_CIVIS) + r")\b
 # CPF..." - minuta sem profissao). Confirmado contra 4 minutas reais com
 # fraseado bem variado (Samuel, Gilker, Marcio, Lueryson) em 2026-07-31.
 RE_TRECHO_QUALIFICACAO = re.compile(
-    r"brasileir[oa]\s*,\s*(.*?)(?=,?\s*(?:nascid[oa]\s+em|natural\s+d[ao]|portador|inscrit[oa]\s+no\s+CPF))",
+    r"brasileir[oa]\s*,\s*(.*?)(?=,?\s*(?:nascid[oa]\s+em|natural\s+d(?:e|a|o)|portador|inscrit[oa]\s+no\s+CPF))",
     re.IGNORECASE | re.DOTALL,
 )
+
+# Algumas minutas colocam a profissao DEPOIS da naturalidade e da data de
+# nascimento: "brasileiro, natural de Maceio, nascido em 14 de agosto de
+# 1986, autonomo, inscrito no CPF...". Nesse formato a regra acima termina
+# corretamente antes de "natural de", mas a profissao precisa ser procurada
+# entre a data de nascimento e o proximo documento qualificativo.
+RE_PROFISSAO_APOS_NASCIMENTO = re.compile(
+    r"nascid[oa]\s+em\s+"
+    r"(?:\d{1,2}\s+de\s+[a-zà-ú]+\s+de\s+\d{4}|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})"
+    r"\s*,\s*(.*?)"
+    r"(?=,?\s*(?:portador(?:a)?|inscrit[oa]\s+no\s+CPF|residente\s+e\s+domiciliad[oa]))",
+    re.IGNORECASE | re.DOTALL,
+)
+
+RE_NACIONALIDADE_AUTOR = re.compile(r"\bbrasileir([oa])\b", re.IGNORECASE)
+RE_ESTADO_CIVIL_AUTOR = re.compile(
+    r"\b(solteir[oa]|casad[oa]|divorciad[oa]|vi[uú]v[oa]|separad[oa]|(?:em\s+)?uni[ãa]o\s+est[áa]vel)\b",
+    re.IGNORECASE,
+)
+
+
+def _primeiros_paragrafos_qualificacao(texto):
+    paragrafos = _dividir_paragrafos(texto) or [re.sub(r"\s+", " ", texto).strip()]
+    return paragrafos[:MAX_PARAGRAFOS_QUALIFICACAO]
 
 
 def extrair_profissao_autor(texto):
@@ -188,16 +220,38 @@ def extrair_profissao_autor(texto):
     jurisprudencia mais adiante no documento). Retorna None se a minuta
     nao mencionar profissao nenhuma - NUNCA inventa/adivinha.
     """
-    paragrafos = _dividir_paragrafos(texto) or [re.sub(r"\s+", " ", texto).strip()]
-    for paragrafo in paragrafos[:MAX_PARAGRAFOS_QUALIFICACAO]:
-        m = RE_TRECHO_QUALIFICACAO.search(paragrafo)
-        if not m:
-            continue
-        segmentos = [s.strip(" .") for s in m.group(1).split(",")]
-        profissao_partes = [s for s in segmentos if s and not RE_ESTADO_CIVIL_SEGMENTO.match(s)]
-        if profissao_partes:
-            return ", ".join(profissao_partes)
-        return None
+    for paragrafo in _primeiros_paragrafos_qualificacao(texto):
+        for regra in (RE_TRECHO_QUALIFICACAO, RE_PROFISSAO_APOS_NASCIMENTO):
+            m = regra.search(paragrafo)
+            if not m:
+                continue
+            segmentos = [s.strip(" .") for s in m.group(1).split(",")]
+            profissao_partes = [
+                s for s in segmentos
+                if s and not RE_ESTADO_CIVIL_SEGMENTO.match(s)
+            ]
+            if profissao_partes:
+                return ", ".join(profissao_partes)
+    return None
+
+
+def extrair_nacionalidade_autor(texto):
+    """Retorna o texto do combo do e-SAJ somente quando constar na minuta."""
+    for paragrafo in _primeiros_paragrafos_qualificacao(texto):
+        m = RE_NACIONALIDADE_AUTOR.search(paragrafo)
+        if m:
+            # O combo de Nacionalidade usa o gentílico no feminino.
+            return "Brasileira"
+    return None
+
+
+def extrair_estado_civil_autor(texto):
+    """Extrai estado civil da qualificacao; nunca deduz pelo nome/sexo."""
+    for paragrafo in _primeiros_paragrafos_qualificacao(texto):
+        m = RE_ESTADO_CIVIL_AUTOR.search(paragrafo)
+        if m:
+            valor = re.sub(r"\s+", " ", m.group(1)).strip()
+            return valor[:1].upper() + valor[1:].lower()
     return None
 
 
@@ -323,6 +377,135 @@ RE_REU_PJ_NUMERADO = re.compile(
     re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
 
+# Bloco de qualificacao numerado usado pelas minutas mais novas:
+# ``1º RÉU(É): NOME..., inscrita no CNPJ ...``.  Diferentemente de
+# RE_REU_PJ_NUMERADO, nao exige a expressao literal ``pessoa juridica`` e
+# aceita qualificacoes longas entre a razao social e o CNPJ.  O limite do
+# bloco e SEMPRE o proximo item ``Nº RÉU``.  Isso e tambem uma trava de
+# integridade: CNPJs apenas mencionados dentro do texto de um reu (filial,
+# empresa do mesmo grupo, litisconsorcio futuro ou empresa expressamente
+# nao incluida) nao viram novas partes por engano.
+RE_BLOCO_REU_NUMERADO = re.compile(
+    r"(?:^|[;\n])[ \t]*(\d{1,3})\s*[ºªo°.]?\s*R[ÉE]U(?:\(É\))?\s*:\s*"
+    r"(.*?)"
+    r"(?=(?:[;\n][ \t]*\d{1,3}\s*[ºªo°.]?\s*R[ÉE]U(?:\(É\))?\s*:)|\Z)",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
+RE_CNPJ_TEXTO = re.compile(r"\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}")
+
+
+def extrair_cnpjs_reus(texto):
+    """Retorna somente os CNPJs das partes efetivamente enumeradas.
+
+    Quando ha blocos ``Nº RÉU``, usa apenas o PRIMEIRO CNPJ de cada bloco.
+    Os demais CNPJs do mesmo bloco sao referencias explicativas e nunca
+    podem ser promovidos automaticamente a partes.  Para modelos antigos,
+    sem essa estrutura, preserva o fallback historico de todos os CNPJs.
+    """
+    blocos = list(RE_BLOCO_REU_NUMERADO.finditer(texto or ""))
+    if blocos:
+        resultado = []
+        for bloco in blocos:
+            encontrados = RE_CNPJ_TEXTO.findall(bloco.group(2))
+            if encontrados and encontrados[0] not in resultado:
+                resultado.append(encontrados[0])
+        if resultado:
+            return resultado
+    return list(dict.fromkeys(RE_CNPJ_TEXTO.findall(texto or "")))
+
+
+def _razao_social_bloco_numerado(bloco):
+    """Isola o nome inicial sem engolir qualificadores entre parenteses."""
+    profundidade = 0
+    fim = len(bloco)
+    for indice, caractere in enumerate(bloco):
+        if caractere == "(":
+            profundidade += 1
+        elif caractere == ")" and profundidade:
+            profundidade -= 1
+        elif caractere == "," and profundidade == 0:
+            fim = indice
+            break
+    nome = bloco[:fim].strip(" ,.;")
+    nome = re.sub(r"\s*\([^)]*\)\s*$", "", nome).strip(" ,.;")
+    # Travessoes com espaco introduzem explicacoes/nomes anteriores. Hifens
+    # internos de nomes como FIVE-TECH e ON-LINE nao casam este separador.
+    # Remove primeiro o parentesis explicativo completo; alguns deles
+    # tambem contem travessao e seriam cortados no meio se a ordem invertesse.
+    nome = re.split(r"\s+[—–]\s+", nome, maxsplit=1)[0]
+    return re.sub(r"\s+", " ", nome) or None
+
+
+def _dados_do_bloco_reu(bloco, cnpj):
+    dados = {
+        "razao_social": _razao_social_bloco_numerado(bloco),
+        "cep": None, "numero_endereco": None, "logradouro": None,
+        "complemento": None, "bairro": None, "cidade": None, "uf": None,
+    }
+    pos_cnpj = bloco.find(cnpj)
+    cauda = bloco[pos_cnpj + len(cnpj):] if pos_cnpj >= 0 else bloco
+    # Algumas qualificacoes informam apenas a cidade da matriz e depois o
+    # endereco completo de uma filial com OUTRO CNPJ. Guarda cidade/UF da
+    # matriz antes de procurar um CEP, sem herdar os dados da filial.
+    m_cidade_matriz = re.search(
+        r"com\s+sede\s+na\s+cidade\s+de\s+"
+        r"([A-ZÀ-Ú][A-ZÀ-Úa-zà-ú'\- ]{1,80}?)\s*[/\-–—]\s*([A-Z]{2})\b",
+        cauda,
+        re.IGNORECASE,
+    )
+    if m_cidade_matriz:
+        dados["cidade"] = re.sub(r"\s+", " ", m_cidade_matriz.group(1)).strip()
+        dados["uf"] = m_cidade_matriz.group(2).upper()
+    m_sede = re.search(
+        r"(?:com\s+sede|com\s+[uú]ltimo\s+domic[ií]lio)\s+(?:n[ao]|em)\s+"
+        r"(.*?CEP\s*\d{2}\.?\d{3}-?\d{3})",
+        cauda,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not m_sede:
+        return dados
+
+    trecho = re.sub(r"\s+", " ", m_sede.group(1)).strip(" ,.")
+    # Se o trecho de endereco contem outro CNPJ, normalmente descreve uma
+    # filial/terceiro. Nao atribuir rua/CEP ao CNPJ principal. Preserva,
+    # contudo, a cidade/UF da matriz se ela apareceu ANTES do segundo CNPJ
+    # (ex.: "matriz em Campinas/SP, e filial ... CNPJ ... Americana/SP").
+    outro_cnpj = RE_CNPJ_TEXTO.search(trecho)
+    if outro_cnpj:
+        cidades_matriz = list(RE_CIDADE_UF.finditer(trecho[:outro_cnpj.start()]))
+        if cidades_matriz:
+            dados["cidade"] = cidades_matriz[-1].group(1).strip()
+            dados["uf"] = cidades_matriz[-1].group(2).upper()
+        return dados
+    m_cep = RE_CEP.search(trecho)
+    if m_cep:
+        dados["cep"] = m_cep.group(1)
+    m_numero = RE_NUMERO_ENDERECO.search(trecho)
+    if m_numero:
+        dados["numero_endereco"] = m_numero.group(1)
+    cidades = list(RE_CIDADE_UF.finditer(trecho))
+    if cidades:
+        cidade = cidades[-1]
+        dados["cidade"] = cidade.group(1).strip()
+        dados["uf"] = cidade.group(2).upper()
+        antes = trecho[:cidade.start()].strip(" ,.")
+        segmentos = [s.strip(" .") for s in antes.split(",") if s.strip(" .")]
+        if segmentos:
+            dados["logradouro"] = segmentos[0]
+            dados["bairro"] = re.sub(
+                r"^bairro\s+", "", segmentos[-1], flags=re.IGNORECASE
+            ).strip()
+            complementos = []
+            for segmento in segmentos[1:-1]:
+                if RE_NUMERO_ENDERECO.search(segmento) or re.fullmatch(
+                    r"s/?n[ºo°]?", segmento, flags=re.IGNORECASE
+                ):
+                    continue
+                complementos.append(segmento)
+            if complementos:
+                dados["complemento"] = ", ".join(complementos)
+    return dados
+
 
 def extrair_dados_reus(texto, cnpjs_reus):
     """
@@ -351,10 +534,23 @@ def extrair_dados_reus(texto, cnpjs_reus):
     resultado = {
         cnpj: {
             "razao_social": None, "cep": None, "numero_endereco": None,
-            "logradouro": None, "bairro": None, "cidade": None, "uf": None,
+            "logradouro": None, "complemento": None, "bairro": None,
+            "cidade": None, "uf": None,
         }
         for cnpj in cnpjs_reus
     }
+
+    # Fonte preferencial: cada CNPJ fica preso ao proprio bloco numerado.
+    # O primeiro CNPJ e a identidade da parte; referencias posteriores no
+    # mesmo bloco nunca podem contaminar o cadastro da empresa seguinte.
+    for match in RE_BLOCO_REU_NUMERADO.finditer(texto or ""):
+        bloco = match.group(2)
+        encontrados = RE_CNPJ_TEXTO.findall(bloco)
+        if not encontrados:
+            continue
+        cnpj_principal = encontrados[0]
+        if cnpj_principal in resultado:
+            resultado[cnpj_principal].update(_dados_do_bloco_reu(bloco, cnpj_principal))
 
     def _preencher(m):
         cnpj = m.group(2)
@@ -416,8 +612,8 @@ def extrair_endereco_e_uf_de_texto(texto):
     Aplica a mesma heuristica de regex (usada tanto para DOCX quanto PDF) sobre
     um unico bloco de texto ja extraido. Retorna dict:
       {"trecho_endereco": str ou None, "cidade": str ou None, "uf": str ou None,
-       "logradouro": str ou None, "bairro": str ou None, "cep": str ou None,
-       "numero": str ou None}
+       "logradouro": str ou None, "complemento": str ou None,
+       "bairro": str ou None, "cep": str ou None, "numero": str ou None}
 
     'bairro': o segmento (separado por virgula) imediatamente ANTES da
     cidade/UF dentro do trecho de endereco (ex.: "..., Cachambi, Rio de
@@ -445,7 +641,8 @@ def extrair_endereco_e_uf_de_texto(texto):
     """
     resultado = {
         "trecho_endereco": None, "cidade": None, "uf": None,
-        "logradouro": None, "bairro": None, "cep": None, "numero": None,
+        "logradouro": None, "complemento": None, "bairro": None,
+        "cep": None, "numero": None,
     }
 
     paragrafos = _dividir_paragrafos(texto) or [re.sub(r"\s+", " ", texto).strip()]
@@ -502,6 +699,18 @@ def extrair_endereco_e_uf_de_texto(texto):
                 bairro_bruto = re.sub(r"^bairro\s+", "", segmentos_antes[-1], flags=re.IGNORECASE).strip()
                 if bairro_bruto and re.search(r"[A-Za-zÀ-ú]", bairro_bruto):
                     resultado["bairro"] = bairro_bruto
+
+                # Tudo que fica entre o segmento do número e o bairro é
+                # complemento. Ex.: "Rua Jangada, nº 403, Apto. 1602,
+                # Bloco B1, Zona 07, Maringá/PR".
+                indice_numero = next(
+                    (i for i, segmento in enumerate(segmentos_antes) if RE_NUMERO_ENDERECO.search(segmento)),
+                    None,
+                )
+                if indice_numero is not None and indice_numero + 1 < len(segmentos_antes) - 1:
+                    complemento = ", ".join(segmentos_antes[indice_numero + 1:-1]).strip(" ,.")
+                    if complemento:
+                        resultado["complemento"] = complemento
 
         break
 
