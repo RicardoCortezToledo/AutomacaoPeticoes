@@ -8,7 +8,8 @@ Fluxo:
 4. Baixa localmente as pastas que contenham tanto "🔵" quanto "CONFERIDO"
    (em qualquer posição no nome; clientes com peticao ja conferida),
    pulando quem ja tem PROTOCOLADO.txt local e quem ainda tem pendencia real de
-   documentos no nome da pasta (so "CONFERIDO" puro ou "(FALTA: apoio)" baixam).
+   documentos no nome da pasta (so "CONFERIDO" puro ou "(FALTA: apoio/extratos/
+   prints, em qualquer combinacao)" baixam).
 4b. Remove pastas locais desatualizadas de clientes que o Drive ja marca como
     "DISTRIBUIDO" (caso ja concluido, pasta local nao e mais necessaria).
 5. Para cada cliente, usa prioritariamente o PDF oficial "🔵 CONFERIDO ... MINUTA"
@@ -192,8 +193,8 @@ def passo2_baixar_pipeline_pdf(servico):
         return None
 
     destino = os.path.join(BASE_DIR, NOME_PDF_PIPELINE)
-    drive_client.baixar_arquivo(servico, pdf["id"], destino)
-    log(f"OK: '{NOME_PDF_PIPELINE}' baixado para: {destino}")
+    drive_client.baixar_arquivo_se_necessario(servico, pdf, destino, log=log)
+    log(f"OK: '{NOME_PDF_PIPELINE}' atualizado em: {destino}")
     return destino
 
 
@@ -323,6 +324,8 @@ def passo4_baixar_pastas_conferido(servico, clientes_folder_id):
     ]
 
     log(f"OK: {len(conferidas)} pasta(s) '{EMOJI_CONFERIDO_OK} {PREFIXO_CONFERIDO}...' encontrada(s) de {len(todas)} pasta(s) totais.")
+
+    _remover_pastas_locais_sem_correspondencia_conferido(conferidas)
 
     clientes = []
     for idx, pasta in enumerate(conferidas, 1):
@@ -542,6 +545,55 @@ def _identidade_cliente_para_sincronizar_status(nome_pasta_cliente):
     return re.sub(r"[^A-Z0-9]+", " ", texto).strip()
 
 
+def _remover_pastas_locais_sem_correspondencia_conferido(conferidas):
+    """
+    Quando um cliente deixa de estar "🔵 CONFERIDO" no Drive (a bola muda
+    de cor, o rotulo muda pra outra coisa que nao seja "DISTRIBUIDO" - a
+    pasta simplesmente some da lista 'conferidas'), a pasta LOCAL baixada
+    antes NUNCA e revisitada pelo loop de download (que so itera as
+    pastas que ESTAO conferidas agora) - fica orfa em disco pra sempre.
+    Bug real confirmado ao vivo 2026-08-07 (cliente Gilker Evangelista
+    Duarte): a bola mudou de cor no Drive e "CONFERIDO" sumiu do nome,
+    mas a pasta local continuou intacta indefinidamente - passo4b so
+    cobre a transicao especifica pra "DISTRIBUIDO", nao qualquer outra
+    mudanca de status.
+
+    Roda logo apos calcular 'conferidas' (a lista atual de pastas
+    "🔵 CONFERIDO" do Drive, ANTES do filtro de pendencia real - cliente
+    com pendencia real ainda esta "conferido", so nao baixa ainda, entao
+    continua contando como identidade valida aqui). Qualquer pasta LOCAL
+    que ainda tenha "CONFERIDO" no proprio nome mas cuja identidade nao
+    bata com NENHUMA pasta 'conferidas' atual e removida.
+
+    SEGURANCA identica as demais rotinas de limpeza deste arquivo: nunca
+    remove uma pasta que contenha NOME_ARQUIVO_PROTOCOLADO.
+    """
+    identidades_validas = {
+        _identidade_cliente_para_sincronizar_status(pasta["name"]) for pasta in conferidas
+    }
+    for nome_local in os.listdir(BASE_DIR):
+        caminho_local = os.path.join(BASE_DIR, nome_local)
+        if not os.path.isdir(caminho_local):
+            continue
+        if not _pasta_tem_status_conferido(nome_local):
+            continue
+        if _identidade_cliente_para_sincronizar_status(nome_local) in identidades_validas:
+            continue
+
+        if os.path.exists(os.path.join(caminho_local, NOME_ARQUIVO_PROTOCOLADO)):
+            log(
+                f"  AVISO: pasta local '{nome_local}' nao esta mais '{EMOJI_CONFERIDO_OK} {PREFIXO_CONFERIDO}' "
+                f"no Drive, mas tem '{NOME_ARQUIVO_PROTOCOLADO}' - NAO removendo (revisar manualmente)."
+            )
+            continue
+
+        log(
+            f"  OK: '{nome_local}' nao esta mais '{EMOJI_CONFERIDO_OK} {PREFIXO_CONFERIDO}' no Drive "
+            "(status mudou) - removendo a pasta local desatualizada."
+        )
+        shutil.rmtree(caminho_local)
+
+
 def _remover_pasta_local_desatualizada(nome_pasta_atual):
     """
     Quando a pendencia de um cliente e resolvida no Drive (ex.: "(FALTA:
@@ -585,24 +637,26 @@ def _extrair_primeiro_parentese(nome):
     return m.group(1).strip() if m else None
 
 
-# Pendencias que NAO bloqueiam o download (regra atualizada em 2026-07-30):
-# "apoio" (Documentos de Apoio nao e obrigatorio) e "extratos" (aceito
-# entrar mesmo faltando, revisao fica pra depois) - sozinhos OU
-# combinados, em qualquer ordem/separador. Qualquer outro item (ex.:
-# procuracao, hipossuficiencia, sigilo bancario) continua bloqueando.
-ITENS_PENDENCIA_PERMITIDOS = {"APOIO", "EXTRATOS"}
+# Pendencias que NAO bloqueiam o download (regra atualizada em 2026-08-07):
+# "apoio" (Documentos de Apoio nao e obrigatorio), "extratos" (aceito
+# entrar mesmo faltando, revisao fica pra depois) e "prints" (Prints das
+# Plataformas, mesmo tratamento - pode vir junto ou separado de
+# apoio/extratos) - sozinhos OU combinados entre si, em qualquer
+# ordem/separador. Qualquer outro item (ex.: procuracao, hipossuficiencia,
+# sigilo bancario) continua bloqueando.
+ITENS_PENDENCIA_PERMITIDOS = {"APOIO", "EXTRATOS", "PRINTS"}
 
 
 def _tem_pendencia_real(parentese):
     """
     So conta como pendencia real um status "FALTA/FALTAM ..." que mencione
     pelo menos um item FORA de ITENS_PENDENCIA_PERMITIDOS - "FALTA: apoio",
-    "FALTA extratos" e "FALTA- apoio, extratos" (em qualquer ordem) NAO
-    contam como pendencia real; "FALTAM DOCS", "FALTA: procuracao" etc.
-    continuam contando. Separador depois de FALTA/FALTAM (":" no nome
-    original do Drive, "-" no nome local depois de drive_client.nome_seguro
-    trocar ":", travessao, virgula, espaco) e irrelevante - so as
-    palavras-chave importam.
+    "FALTA extratos", "FALTA prints" e "FALTA- apoio, extratos, prints"
+    (em qualquer ordem/combinacao) NAO contam como pendencia real; "FALTAM
+    DOCS", "FALTA: procuracao" etc. continuam contando. Separador depois
+    de FALTA/FALTAM (":" no nome original do Drive, "-" no nome local
+    depois de drive_client.nome_seguro trocar ":", travessao, virgula,
+    espaco) e irrelevante - so as palavras-chave importam.
     """
     normalizado = verificar_minuta._sem_acento(parentese).upper().strip()
     if not normalizado.startswith("FALTA"):

@@ -24,10 +24,13 @@ import tempfile
 import time
 from urllib.parse import parse_qs, urlparse
 
+import configuracoes
 import controle_execucao
 import eproc_peticionar
 import extrair_endereco
+import telegram_alertas
 import verificar_minuta
+import whatsapp_client
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
     ElementNotInteractableException,
@@ -2346,8 +2349,12 @@ def resolver_conflito_competencia(driver, texto_competencia, log=print, timeout=
     permite mais de uma vara. Combo sem id fixo conhecido ainda (achar por
     ser o unico <select> na tela antes da secao 'Dados do processo').
 
-    'texto_competencia' e decisao HUMANA (ex.: 'Cível') - essa funcao nunca
-    adivinha sozinha qual competencia escolher.
+    'texto_competencia' e sempre 'Cível' na pratica (ver
+    protocolar_e_confirmar) - decisao de negocio do escritorio, mesma
+    regra ja usada no eproc (nunca Juizado Especial/vara especializada,
+    ver eproc_peticionar.preencher_etapa2) - continua parametro explicito
+    aqui pra deixar a decisao visivel no chamador, nao escondida dentro
+    desta funcao.
     """
     sels = driver.find_elements(By.TAG_NAME, "select")
     if not sels:
@@ -2362,28 +2369,180 @@ def resolver_conflito_competencia(driver, texto_competencia, log=print, timeout=
     return True
 
 
-def protocolar(driver, log=print, timeout=15):
-    """
-    Clica no botão final 'Protocolar' (id='formBotoesAcao:btnProtocolar')
-    da aba PROTOCOLAR INICIAL - AÇÃO IRREVERSÍVEL, distribui o processo de
-    verdade no tribunal (gera número de processo real e o encaminha para
-    julgamento). NUNCA chamar esta função automaticamente/sem confirmação
-    humana explícita e específica para ESSE processo - mesma regra
-    absoluta do e-SAJ/eproc (ver tj_browser/eproc_peticionar: a automação
-    para antes do protocolo real, esperando decisão do advogado).
+_RE_CONFIRMACAO_PROTOCOLO_PJE = re.compile(
+    r"distribu[íi]do\s+com\s+o\s+n[uú]mero\s+(\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4})\s+"
+    r"para\s+o\s+[oó]rg[ãa]o\s+(.+?)\.",
+    re.IGNORECASE,
+)
 
-    Confirmado ao vivo em 2026-08-02 (cliente Gilson Coelho Nery dos
-    Santos, PJe-TJBA): depois de clicar, se resolver_conflito_competencia
-    já tiver sido chamado, aparece direto a mensagem de sucesso "Processo
-    distribuído com o número <NNNNNNN-DD.AAAA.J.TR.OOOO> para o órgão
-    <vara>" - popula também 'Número do processo'/'Órgão julgador'/'Data da
-    distribuição' na seção 'Dados do processo' da mesma tela, e substitui
-    os botões de ação por 'SALVAR COMPROVANTE'/'NOVO PROCESSO'/'DOWNLOAD DE
-    DOCUMENTOS EM PDF'.
+
+def documentos_ja_assinados(driver):
     """
-    driver.find_element(By.ID, "formBotoesAcao:btnProtocolar").click()
-    time.sleep(timeout)
-    log("  Protocolar clicado - conferir mensagem de sucesso/número do processo distribuído.")
+    True se a mensagem "Documento(s) assinado(s) com sucesso. Proceda
+    agora com o protocolo na próxima aba." ja apareceu na aba INCLUIR
+    PETIÇÕES E DOCUMENTOS (depois de assinar_documentos + PIN informado
+    na janela nativa do PJe Office).
+
+    Usado tanto pra decidir se pode avancar direto pra PROTOCOLAR INICIAL
+    sem clicar em Assinar de novo, quanto (retomada) pra NUNCA
+    reclassificar/reenviar os anexos - BUG REAL confirmado ao vivo
+    2026-08-07 (cliente Ramilton Martins Baião, PJe-TJBA): clicar 'Tentar
+    Novamente' na MessageBox enquanto o PIN ainda estava sendo digitado
+    manualmente fazia a retomada cair de novo no bloco de classificar
+    anexos, que RECARREGA a aba e perde as marcações de Sigiloso (ver
+    ARMADILHA no docstring de assinar_documentos).
+    """
+    try:
+        texto = verificar_minuta._sem_acento(driver.find_element(By.TAG_NAME, "body").text or "").upper()
+    except Exception:
+        return False
+    return "ASSINADO" in texto and "SUCESSO" in texto
+
+
+def aguardar_documentos_assinados(driver, log=print, timeout=180):
+    """
+    Espera ate 'timeout' segundos a confirmacao de assinatura aparecer
+    (ver documentos_ja_assinados) depois de assinar_documentos ja ter
+    clicado em ASSINAR DOCUMENTO(S). A assinatura depende do PIN ser
+    digitado manualmente pelo usuario na janela nativa do PJe Office
+    (ainda sem preenchimento automatico - ver docstring de
+    assinar_documentos), entao o timeout default e generoso. Retorna
+    True/False, NUNCA levanta excecao - quem chama decide o que fazer se
+    estourar (ex.: bloquear com a MessageBox de decisao em vez de seguir
+    sozinho pro protocolo).
+    """
+    try:
+        WebDriverWait(driver, timeout).until(lambda d: documentos_ja_assinados(d))
+        log("  OK: 'Documento(s) assinado(s) com sucesso' detectado.")
+        return True
+    except Exception:
+        log(f"  AVISO: nao vi a confirmacao de assinatura em {timeout}s (PIN ainda pendente?).")
+        return False
+
+
+def protocolar_e_confirmar(driver, log=print, timeout_protocolo=90):
+    """
+    Automatiza o restante da aba PROTOCOLAR INICIAL - SO deve ser chamada
+    depois que a tela ja mostrou "Documento(s) assinado(s) com sucesso"
+    (ver documentos_ja_assinados/aguardar_documentos_assinados). Resolve
+    o conflito de competência escolhendo SEMPRE 'Cível' quando o combo
+    aparecer (decisão de negócio confirmada pelo usuário 2026-08-07 -
+    mesma regra do eproc: nunca Juizado Especial/vara especializada) e
+    clica no botão 'PROTOCOLAR' (id='formBotoesAcao:btnProtocolar') -
+    AÇÃO IRREVERSÍVEL, distribui o processo de verdade no tribunal.
+
+    Confirmado ao vivo em 2026-08-07 (cliente Ramilton Martins Baião,
+    PJe-TJBA): depois do clique, o PJe abriu uma ABA/JANELA NOVA do
+    navegador com "Processo distribuído com o número <CNJ> para o órgão
+    <vara>." - por isso verifica a confirmação em QUALQUER aba/janela
+    aberta desde o clique, e também na aba atual (alguns tribunais podem
+    mostrar isso sem abrir uma janela nova). Termina com o foco do driver
+    na aba/janela onde a confirmação apareceu.
+
+    IDEMPOTENTE: se a tela atual JA mostrar a confirmação (retomada depois
+    de um protocolo que já tinha acontecido), extrai e retorna sem clicar
+    de novo - nunca protocola duas vezes o mesmo processo. Se não houver
+    confirmação nem o botão PROTOCOLAR na tela, levanta RuntimeError (não
+    finge sucesso nem adivinha).
+
+    Retorna dict {'numero_processo', 'orgao', 'texto'}.
+    """
+    texto_atual = driver.find_element(By.TAG_NAME, "body").text or ""
+    m = _RE_CONFIRMACAO_PROTOCOLO_PJE.search(texto_atual)
+    if m:
+        numero_processo, orgao = m.group(1), re.sub(r"\s+", " ", m.group(2)).strip()
+        log(f"  OK: tela ja mostrava o protocolo confirmado (retomada) - numero {numero_processo}.")
+        return {"numero_processo": numero_processo, "orgao": orgao, "texto": texto_atual}
+
+    botoes = driver.find_elements(By.ID, "formBotoesAcao:btnProtocolar")
+    if not botoes:
+        raise RuntimeError(
+            "PAROU: aba 'Protocolar Inicial' sem o botao PROTOCOLAR e sem confirmacao de protocolo "
+            "ja visivel - revisar manualmente antes de tentar de novo."
+        )
+
+    try:
+        resolver_conflito_competencia(driver, "Cível", log=log)
+    except Exception as e:
+        log(f"  AVISO: tentativa de resolver conflito de competência falhou "
+            f"({eproc_peticionar._mensagem_curta(e)}) - seguindo mesmo assim (pode nao haver conflito nesse processo).")
+
+    handles_antes = set(driver.window_handles)
+    log("  Clicando em PROTOCOLAR - PETICAO SENDO PROTOCOLADA (acao irreversivel)...")
+    driver.find_elements(By.ID, "formBotoesAcao:btnProtocolar")[0].click()
+
+    def _confirmacao_em_alguma_aba(d):
+        candidatos = list(set(d.window_handles) - handles_antes) + [d.current_window_handle]
+        for handle in candidatos:
+            try:
+                d.switch_to.window(handle)
+                texto = d.find_element(By.TAG_NAME, "body").text or ""
+            except Exception:
+                continue
+            achou = _RE_CONFIRMACAO_PROTOCOLO_PJE.search(texto)
+            if achou:
+                return handle, texto
+        return False
+
+    resultado = WebDriverWait(driver, timeout_protocolo).until(_confirmacao_em_alguma_aba)
+    handle_confirmado, texto_confirmacao = resultado
+    driver.switch_to.window(handle_confirmado)
+
+    m = _RE_CONFIRMACAO_PROTOCOLO_PJE.search(texto_confirmacao)
+    numero_processo, orgao = m.group(1), re.sub(r"\s+", " ", m.group(2)).strip()
+    log(f"  PROTOCOLO CONFIRMADO. Numero: {numero_processo}. Orgao: {orgao}.")
+    return {"numero_processo": numero_processo, "orgao": orgao, "texto": texto_confirmacao}
+
+
+def notificar_protocolo_via_whatsapp(driver, dados, numero_processo, orgao, log=print):
+    """
+    Mesmo papel de eproc_peticionar.notificar_protocolo_via_whatsapp/
+    projudi_peticionar.notificar_protocolo_via_whatsapp, pro PJe: recebe o
+    numero do processo e o orgao ja extraidos por protocolar_e_confirmar
+    (o PJe pode mostrar a confirmacao numa aba/janela separada, entao a
+    extracao acontece la, nao aqui) e manda a notificacao pro contato
+    configurado em configuracoes.carregar_configuracoes()["whatsapp_numero"].
+
+    Mesma cadeia de seguranca dos outros dois: mensagem sempre logada
+    primeiro, ate 3 tentativas de WhatsApp, fallback pro Telegram se todas
+    falharem, NUNCA levanta excecao pra fora (o protocolo real ja
+    aconteceu antes desta chamada) - regra explicita do usuario
+    (2026-08-07): o Zap final NUNCA pode falhar em silencio, pra QUALQUER
+    TJ.
+
+    Retorna whatsapp_ok (bool).
+    """
+    nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
+    cpf_digitos = re.sub(r"\D", "", dados.get("cpf_autor") or "")
+
+    linhas_mensagem = ["Processo distribuído", nome_cliente, f"Processo número: {numero_processo}"]
+    if orgao:
+        linhas_mensagem.append(orgao)
+    linhas_mensagem.append(f"Cpf {cpf_digitos}, Valor da causa: R$ {dados['valor_causa']}")
+    mensagem = "\n".join(linhas_mensagem)
+
+    log("=" * 70)
+    log("MENSAGEM A SER ENVIADA (PJe - Processo distribuído):")
+    log(mensagem)
+    log("=" * 70)
+
+    numero_destino = configuracoes.carregar_configuracoes()["whatsapp_numero"]
+    log(f"Enviando notificacao via WhatsApp para {numero_destino} (ate 3 tentativas)...")
+    whatsapp_ok = whatsapp_client.enviar_whatsapp_com_retentativas(
+        numero_destino, mensagem, log_fn=log, tentativas=3
+    )
+
+    if whatsapp_ok:
+        log("  OK: notificacao de WhatsApp enviada.")
+    else:
+        log("  AVISO: as 3 tentativas de WhatsApp falharam - acionando fallback pelo Telegram.", "ERROR")
+        telegram_ok = telegram_alertas.enviar_alerta(mensagem, log=log, ignorar_toggle=True)
+        if telegram_ok:
+            log(f"  AVISO PARA O USUARIO: WhatsApp falhou pra '{nome_cliente}' - notificacao enviada pelo TELEGRAM como fallback.", "ERROR")
+        else:
+            log(f"  ERRO CRITICO: WhatsApp E Telegram falharam pra '{nome_cliente}' - mensagem acima precisa ser encaminhada MANUALMENTE.", "ERROR")
+
+    return whatsapp_ok
 
 
 def finalizar_cadastro_parte(driver, log=print, timeout=15):

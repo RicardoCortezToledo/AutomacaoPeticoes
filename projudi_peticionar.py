@@ -252,6 +252,7 @@ def entrar_por_certificado_e_aguardar(driver, log=print, intervalo=4):
     inicio = time.time()
     proximo_aviso = 0
     while not _autenticado(driver):
+        controle_execucao.verificar_pausa()
         decorrido = int(time.time() - inicio)
         if decorrido >= proximo_aviso:
             _log(log, "  Aguardando usuario concluir Token, PIN e Assinador do Projudi...", "WARNING")
@@ -768,6 +769,117 @@ def _cadastrar_pessoa_juridica_nova(driver, cnpj, dados_reu, log=print):
         raise ProjudiParou(f"CNPJ mudou ao abrir enderecos da nova PJ {razao}")
     _selecionar_ou_criar_endereco(driver, dados_reu, log)
     _log(log, f"  OK: nova pessoa juridica '{razao}' ({cnpj}) cadastrada com dados da minuta.")
+
+
+_TERMOS_NAO_DECLARADO = {"nao declarado", "nao informado", "nao informada"}
+
+
+def _opcao_nao_declarada(select_el):
+    """
+    Valor de uma opcao "Não Declarado"/"Não Informado" num <select>, ou
+    None se essa opcao nao existir. Mesmo criterio generico ja usado em
+    eproc_peticionar._eh_opcao_nao_identificada - nao hardcoda ids
+    especificos, so filtra pela PRESENCA dessa opcao no combo (campos que
+    exigem um valor real, tipo UF, simplesmente nao tem essa opcao).
+    """
+    for o in Select(select_el).options:
+        normalizado = re.sub(r"[\s:;,./()\[\]{}_-]+", " ", _normalizar(o.text)).strip()
+        if normalizado in {t.upper() for t in _TERMOS_NAO_DECLARADO}:
+            return o.get_attribute("value")
+    return None
+
+
+def _cadastrar_pessoa_fisica_nova(driver, cpf, dados, log=print):
+    """
+    Cadastra autor (Pessoa Fisica) ausente do Projudi, com os dados ja
+    extraidos da minuta - espelha _cadastrar_pessoa_juridica_nova (reu),
+    mapeado ao vivo em 2026-08-07 (cliente Leonardo de Carvalho, CPF nunca
+    usado antes no Projudi-TJPR).
+
+    So preenche o que a minuta realmente trouxe (profissao NAO existe
+    campo proprio nesta tela; RG/orgao/estado civil/sexo sao OPCIONAIS -
+    pulados com aviso se o dado nao existir ou nao bater com uma opcao
+    exata do combo, nunca adivinha). O UNICO campo obrigatorio sem fonte
+    na minuta e "Raça" ('Gênero/Raça', marcado com *) - Projudi tem opcao
+    literal "Não Declarado" pra isso (mesma logica generica de
+    eproc_peticionar._preencher_combos_nao_declarados: nunca inventa uma
+    raca, so usa a opcao de autodeclaracao ausente que o proprio combo
+    oferece).
+    """
+    nome_cliente = verificar_minuta.nome_cliente_limpo(
+        os.path.basename(dados["pasta_cliente"].rstrip("/\\"))
+    )
+    driver.find_element(By.ID, "addButton").click()
+    driver.switch_to.parent_frame()
+    _entrar_dialogo_com_elemento(driver, "nome")
+
+    _preencher_input(driver, "nome", nome_cliente)
+    _preencher_input(driver, "cpfCnpj", _digitos(cpf))
+
+    rg_numero = dados.get("rg_numero_autor")
+    if rg_numero:
+        _preencher_input(driver, "rg", rg_numero)
+    rg_orgao = dados.get("rg_orgao_autor")
+    if rg_orgao:
+        try:
+            _selecionar_texto_exato(_campo(driver, "orgaoRG"), rg_orgao.split("/")[0].strip(), "Orgao do RG")
+        except ProjudiParou as e:
+            _log(log, f"  AVISO: orgao do RG '{rg_orgao}' nao e opcao exata no Projudi - deixando em branco: {e}", "WARNING")
+
+    estado_civil = dados.get("estado_civil_autor")
+    if estado_civil:
+        try:
+            _selecionar_texto_exato(_campo(driver, "idEstadoCivil"), estado_civil, "Estado Civil")
+        except ProjudiParou as e:
+            _log(log, f"  AVISO: estado civil '{estado_civil}' nao e opcao exata no Projudi - deixando 'Não Informado': {e}", "WARNING")
+
+    sexo = dados.get("sexo_autor")
+    if sexo in ("M", "F"):
+        campo_sexo = driver.find_element(By.ID, "sexo1" if sexo == "M" else "sexo2")
+        if not campo_sexo.is_selected():
+            campo_sexo.click()
+
+    valor_nao_declarado = _opcao_nao_declarada(_campo(driver, "idRaca"))
+    if valor_nao_declarado is None:
+        raise ProjudiParou("campo obrigatorio 'Raça' sem opcao 'Não Declarado' - Projudi mudou o combo")
+    Select(_campo(driver, "idRaca")).select_by_value(valor_nao_declarado)
+
+    if _digitos(driver.find_element(By.ID, "cpfCnpj").get_attribute("value")) != _digitos(cpf):
+        raise ProjudiParou(f"CPF mudou antes de salvar a nova PF {nome_cliente}")
+    driver.find_element(By.ID, "saveButton").click()
+    driver.switch_to.parent_frame()
+
+    limite = time.time() + TIMEOUT
+    confirmado = False
+    while time.time() < limite and not confirmado:
+        controle_execucao.verificar_pausa()
+        for frame in reversed(driver.find_elements(By.CSS_SELECTOR, "div.dialog iframe")):
+            try:
+                if not frame.is_displayed():
+                    continue
+                driver.switch_to.frame(frame)
+                corpo = driver.find_element(By.TAG_NAME, "body").text
+                if "CONFIRMACAO DA PARTE" in _normalizar(corpo) and _digitos(cpf) in _digitos(corpo):
+                    confirmado = True
+                    break
+                driver.switch_to.parent_frame()
+            except StaleElementReferenceException:
+                try:
+                    driver.switch_to.parent_frame()
+                except Exception:
+                    pass
+        if not confirmado:
+            time.sleep(0.4)
+    if not confirmado:
+        raise ProjudiParou(f"Projudi nao confirmou o cadastro da nova PF {nome_cliente} ({cpf})")
+    driver.find_element(By.ID, "selectButton").click()
+    driver.switch_to.parent_frame()
+    _entrar_dialogo(driver, "enderecoSelecao")
+    corpo = driver.find_element(By.TAG_NAME, "body").text
+    if _digitos(cpf) not in _digitos(corpo):
+        raise ProjudiParou(f"CPF mudou ao abrir enderecos da nova PF {nome_cliente}")
+    _selecionar_ou_criar_endereco(driver, _dados_endereco_autor(dados), log)
+    _log(log, f"  OK: nova pessoa fisica (autor) '{nome_cliente}' ({cpf}) cadastrada com dados da minuta.")
 
 
 def _radios_endereco(driver):
@@ -1425,11 +1537,11 @@ def adicionar_autor_existente(driver, dados, log=print):
         _digitos(cpf) in _digitos(r.find_element(By.XPATH, "ancestor::tr").text)
         for r in driver.find_elements(By.CSS_SELECTOR, "input[name='codParte']")
     ):
-        raise ProjudiParou(
-            f"autor {cpf} nao foi encontrado no cadastro do Projudi; cadastro novo de PF nao sera inventado"
-        )
-    _selecionar_resultado_documento_exato(driver, cpf, None, log)
-    _selecionar_ou_criar_endereco(driver, _dados_endereco_autor(dados), log)
+        _log(log, f"  AVISO: CPF {cpf} nao existe no Projudi; cadastrando a PF (autor) com os dados da minuta.")
+        _cadastrar_pessoa_fisica_nova(driver, cpf, dados, log)
+    else:
+        _selecionar_resultado_documento_exato(driver, cpf, None, log)
+        _selecionar_ou_criar_endereco(driver, _dados_endereco_autor(dados), log)
 
     entrar_conteudo(driver)
     WebDriverWait(driver, TIMEOUT).until(
@@ -1575,11 +1687,19 @@ def _tipo_documento_padrao_projudi(nome_arquivo):
 
 
 def _descricao_outros_projudi(nome_arquivo):
+    """
+    Descricao pro campo '#descricoesN' quando o tipo selecionado e
+    'Outros'. Usa o mapeamento fixo se existir; caso contrario (documento
+    sem nome padronizado, ex.: 'Documentos de Apoio' - pedido explicito do
+    usuario 2026-08-07 pra nunca mais travar so por isso) cai no proprio
+    nome do arquivo sem extensao, truncado pro limite de 200 caracteres do
+    campo (maxlength='200', confirmado ao vivo).
+    """
     nome_normalizado = _normalizar(nome_arquivo)
     for chave, descricao in DESCRICAO_OUTROS_PROJUDI:
         if chave in nome_normalizado:
             return descricao
-    return None
+    return os.path.splitext(nome_arquivo)[0][:200]
 
 
 def _aguardar_assinatura_pin(driver, log=print, intervalo=4):
@@ -1682,8 +1802,19 @@ def enviar_e_classificar_documentos(driver, dados, log=print):
             _log(log, f"  OK: '{nome_arquivo}' auto-classificado pelo Projudi como '{sel.first_selected_option.text}'.")
             continue
         if not tipo_esperado:
-            raise ProjudiParou(
-                f"'{nome_arquivo}' nao foi auto-classificado pelo Projudi e nao tem mapeamento fixo conhecido"
+            # Pedido explicito do usuario 2026-08-07: documento sem
+            # mapeamento fixo NAO trava mais o cliente inteiro (antes
+            # levantava ProjudiParou, abrindo a MessageBox de erro pro
+            # advogado resolver manualmente so por causa de um nome de
+            # arquivo fora do padrao, ex.: "Documentos de Apoio"). Cai em
+            # "Outros" - unico tipo generico que sempre existe na lista
+            # fixa do Projudi - com o nome do arquivo como descricao.
+            tipo_esperado = "Outros"
+            _log(
+                log,
+                f"  AVISO: '{nome_arquivo}' nao foi auto-classificado pelo Projudi e nao tem mapeamento fixo "
+                "conhecido - usando 'Outros'.",
+                "WARNING",
             )
         opcoes = [o for o in sel.options if _normalizar(o.text) == _normalizar(tipo_esperado)]
         if len(opcoes) != 1:
@@ -1692,8 +1823,6 @@ def enviar_e_classificar_documentos(driver, dados, log=print):
         time.sleep(1)
         if _normalizar(tipo_esperado) == "OUTROS":
             descricao = _descricao_outros_projudi(nome_arquivo)
-            if not descricao:
-                raise ProjudiParou(f"'{nome_arquivo}' classificado como 'Outros' sem descricao fixa conhecida")
             campo_descricao = driver.find_element(By.ID, f"descricoes{indice}")
             campo_descricao.clear()
             campo_descricao.send_keys(descricao)
@@ -1796,15 +1925,28 @@ def notificar_protocolo_via_whatsapp(driver, dados, log=print):
     NUNCA levanta excecao pra fora (o protocolo real ja aconteceu antes
     desta chamada).
     """
+    nome_pasta = os.path.basename(dados["pasta_cliente"].rstrip("/\\"))
+    nome_cliente = verificar_minuta.nome_cliente_limpo(nome_pasta)
+
     entrar_conteudo(driver)
     texto_pagina = driver.find_element(By.TAG_NAME, "body").text
     protocolo, juizo = _extrair_protocolo_e_juizo(texto_pagina)
     if not protocolo:
-        _log(log, "  AVISO: nao consegui extrair o numero do protocolo da tela de confirmacao - notificacao de WhatsApp NAO enviada.", "ERROR")
+        # Regra explicita do usuario (2026-08-07, mesma causa raiz do bug
+        # corrigido em eproc_peticionar.notificar_protocolo_via_whatsapp): o
+        # Zap final NUNCA pode falhar em silencio, pra QUALQUER TJ. Se nem o
+        # numero do protocolo puder ser extraido, dispara um alerta de
+        # Telegram IMEDIATO em vez de so logar e sumir ate o resumo final.
+        mensagem_alerta = (
+            "ALERTA CRITICO: protocolo (Projudi) pode ter sido concluido, mas a "
+            "notificacao automatica FALHOU ao extrair o numero do protocolo.\n"
+            f"Cliente: {nome_cliente}\n"
+            f"URL atual: {driver.current_url}\n"
+            "Confira manualmente e avise o cliente/proximo robo pelo WhatsApp."
+        )
+        _log(log, mensagem_alerta, "ERROR")
+        telegram_alertas.enviar_alerta(mensagem_alerta, log=log, ignorar_toggle=True)
         return None
-
-    nome_pasta = os.path.basename(dados["pasta_cliente"].rstrip("/\\"))
-    nome_cliente = verificar_minuta.nome_cliente_limpo(nome_pasta)
     cpf_digitos = _digitos(dados.get("cpf_autor"))
 
     linhas_mensagem = ["Processo protocolado (Projudi)", nome_cliente, f"Protocolo da peticao: {protocolo}"]

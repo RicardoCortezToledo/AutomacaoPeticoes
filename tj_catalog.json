@@ -69,7 +69,7 @@
     "uf": "GO",
     "estado": "Goiás",
     "tribunal": "Tribunal de Justiça do Estado de Goiás",
-    "sistema": "PJD (Processo Judicial Digital) / Projudi",
+    "sistema": "PJD",
     "url_login_advogado": "https://pjd.tjgo.jus.br/",
     "observacoes": "Testado em 21/07/2026: a URL já carrega diretamente um formulário de login (campos Usuario/Senha + opção 'Acessar com Certificado Digital'), sem nenhuma tela intermediária de escolha de instância. TJGO está em transição do sistema Projudi (https://projudi.tjgo.jus.br/LogOn) para o novo PJD-TJGO; ambos compartilham a mesma base de dados e coexistem (algumas funcionalidades ainda remetem o usuário de volta ao Projudi). Recomenda-se confirmar periodicamente com o tribunal/OAB-GO qual é o portal oficial vigente, por isso confiança mantida como média (incerteza é sobre qual sistema é o 'oficial' no momento, não sobre a tela de login em si).",
     "confianca": "media"

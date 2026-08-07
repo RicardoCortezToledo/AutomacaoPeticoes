@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+from datetime import datetime, timezone
 
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
@@ -164,8 +165,19 @@ def encontrar_subpasta_por_nome(servico, folder_id, nome_exato):
     return None
 
 
-def baixar_arquivo(servico, file_id, destino_local):
-    """Baixa um arquivo binario (docx, pdf, jpg, etc) do Drive para o caminho local."""
+def _epoch_modified_time(modified_time_str):
+    """Converte o 'modifiedTime' RFC3339 do Drive (ex: '2026-08-06T22:27:14.123Z') pra epoch (float)."""
+    return datetime.fromisoformat(modified_time_str.replace("Z", "+00:00")).timestamp()
+
+
+def baixar_arquivo(servico, file_id, destino_local, modified_time=None):
+    """
+    Baixa um arquivo binario (docx, pdf, jpg, etc) do Drive para o caminho
+    local. Se 'modified_time' (o 'modifiedTime' RFC3339 do Drive) for
+    passado, grava essa data como mtime do arquivo local (os.utime) - e o
+    que permite baixar_arquivo_se_necessario comparar depois "Drive mudou
+    desde que eu baixei?" sem precisar de um manifesto separado.
+    """
     request = servico.files().get_media(fileId=file_id)
     caminho = _caminho_longo(destino_local)
     os.makedirs(os.path.dirname(caminho), exist_ok=True)
@@ -174,45 +186,50 @@ def baixar_arquivo(servico, file_id, destino_local):
         done = False
         while not done:
             _, done = downloader.next_chunk()
+    if modified_time:
+        epoch = _epoch_modified_time(modified_time)
+        os.utime(caminho, (epoch, epoch))
     return destino_local
 
 
 def baixar_arquivo_se_necessario(servico, item, destino_local, log=print, sufixo_log=""):
     """
-    Baixa 'item' (dict do Drive - precisa ter pelo menos id/name/size) pra
-    'destino_local', A NAO SER que ja exista localmente com o MESMO
-    TAMANHO (bytes) do arquivo no Drive - nesse caso pula o download
-    (pedido do usuario 2026-07-31: evita rebaixar centenas de MB de
-    documentos que o cliente ja tem em disco). USAR SEMPRE este helper em
-    vez de chamar baixar_arquivo() direto pra qualquer download individual
-    - baixar_arquivo() sozinho nao tem esse cache/verificacao.
+    Baixa 'item' (dict do Drive - precisa ter pelo menos id/name/modifiedTime)
+    pra 'destino_local', A NAO SER que ja exista localmente com mtime >=
+    'modifiedTime' do Drive - nesse caso pula o download (pedido do usuario
+    2026-07-31, refinado 2026-08-07 pra comparar DATA em vez de tamanho:
+    tamanho em bytes nao pega edicao que mantem o mesmo numero de
+    caracteres). USAR SEMPRE este helper em vez de chamar baixar_arquivo()
+    direto pra qualquer download individual - baixar_arquivo() sozinho nao
+    tem esse cache/verificacao.
 
-    So compara tamanho (Drive nao expoe um hash de conteudo simples via
-    'files.list'); se o tamanho bater, assume que e o mesmo arquivo.
-    'size' nao vem preenchido pra Google Docs/Sheets nativos (sem
-    representacao binaria) - nesse caso (raro nesse projeto, que so lida
-    com PDF/DOCX reais) sempre baixa de novo, por seguranca.
+    A comparacao so funciona porque baixar_arquivo() grava o 'modifiedTime'
+    do Drive como mtime do arquivo local (os.utime) no momento do download -
+    sem isso, o mtime local seria so "quando eu baixei", sem relacao com a
+    data de edicao no Drive. 'modifiedTime' ausente no item (raro nesse
+    projeto, que so lida com PDF/DOCX reais) sempre baixa de novo, por
+    seguranca.
 
     'sufixo_log': texto extra pro log quando o arquivo E baixado (ex.:
     "(unico item baixado de 'Pasta de Seguranca')") - ignorado quando o
     download e pulado (usa sempre a mesma mensagem generica de 'pulando').
     """
-    tamanho_drive = item.get("size")
+    modified_time = item.get("modifiedTime")
     caminho_longo = _caminho_longo(destino_local)
-    if tamanho_drive is not None and os.path.exists(caminho_longo):
-        if os.path.getsize(caminho_longo) == int(tamanho_drive):
-            log(f"   [ARQUIVO] {item['name']} - ja existe localmente com o mesmo tamanho, pulando download.")
+    if modified_time and os.path.exists(caminho_longo):
+        if os.path.getmtime(caminho_longo) >= _epoch_modified_time(modified_time):
+            log(f"   [ARQUIVO] {item['name']} - ja existe localmente atualizado, pulando download.")
             return destino_local
 
     log(f"   [ARQUIVO] {item['name']}{sufixo_log}")
-    return baixar_arquivo(servico, item["id"], destino_local)
+    return baixar_arquivo(servico, item["id"], destino_local, modified_time=modified_time)
 
 
 def baixar_pasta_recursiva(servico, folder_id, destino_local, log=print):
     """
     Baixa recursivamente todo o conteudo de uma pasta do Drive para uma
     pasta local - ver baixar_arquivo_se_necessario pra a logica de pular
-    arquivos ja baixados com o mesmo tamanho.
+    arquivos ja baixados e atualizados (compara data de modificacao).
     """
     os.makedirs(_caminho_longo(destino_local), exist_ok=True)
     itens = listar_filhos(servico, folder_id)

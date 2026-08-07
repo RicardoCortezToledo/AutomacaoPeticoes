@@ -477,3 +477,17 @@ preenchi alguns dados e vi que o Rogerio eh realmente no eSAJ TJ AL (anexo 1). V
 eu vou usar todo o seu conhecimento adquirido para programar o proijeto VitorBOT no laptop. Quero que vc pegue todo o seu conhecinmento adquirido em todas as janelas de context ate agora e crie uma memoria, um JSON ou TXT e grave na pasta do projeto.
 vou subir seu conhecimento sobre o projeto a partir dessde JSON/TXT la no laptop
 ---------------------------------------------------------------------------------------------
+cada TJ de cada estado tem o seu site principal e o seu fallback, nem todos, mas a maioria. 
+o eProc de todos os TJs foi o primeiro a ser usada para estudo. Alguns eProcs tem uma especificidade que outros nao tem, mas a maior parte do site eh igual, navegabilidae etc.
+a mesma coisa pro eSAJ e PJe
+eSAJ TJAL por exemplo, tem que clicar em alguns paineis antes de chegar na tela de uploads, ja o eSAJ TJSP clica peticionar e ja vai direto pra tela de uploads
+ePropc TJPA, por exemplo, vc escolhe o assunto clicando na combo e aparece um placeholder pra digitar e filtrar valores, ja eProc BA a combo nao tem placeholder, tem que abrir a combo do assunto e procurar na lista, por exemplo
+o claude code mapeou eSaj-TJSP, esaj TJAL, eProcs de alguns estados e alguns PJes, mas nao todos
+ele fez pelo agente autonomo dentro do VSCOde todo o caminho das telas, reconhecendo passo a passo e fazendo uploads dos documentos, atribuindo um tipo pra cada docmento e protocolando
+o problema eh que quando eh feito pela IA, ele vai lendo a tela, preenchendo os campos com base na minuta da pasta do cliente, reconhecendo os campos na tela, clicando no botao certo, ate chegar ao seu final, porem quando eu passo pro codigo e executo o programa vitorBOT, ele vai tao rapido que nao espera alguns objetos carregarem, da erro e abre a messagebox para eu tentar resolver manualmente. 
+o que eu quero
+que o programa seja igual o agente autonomo, q ele va devagar, estude a tela toda, preenche o campo, pesquise, se der erro, qq exception no codigo, tente de novo, de outra maneira, olhe se tgem outra possibilidade de resolver, como uma IA, e nao como um burro desembestado apressado, doido pra me passar o comando para eu resolver
+cada erro em tela o sistema deve ter no minimo um loop de 3 tentativas, principalmente quando tem combobox, DIV flutuante, botoes que ao clicar da erro de JS, listas, etc.
+---------------------------------------------------------------------------------------------
+adicione a regra de download do google drive o seguinte
+1) 

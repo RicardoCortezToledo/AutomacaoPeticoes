@@ -10,12 +10,60 @@ import os
 import unicodedata
 
 import docx
+import requests
 
 UFS_VALIDAS = {
     "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG", "MS",
     "MT", "PA", "PB", "PE", "PI", "PR", "RJ", "RN", "RO", "RR", "RS", "SC",
     "SP", "SE", "TO",
 }
+
+
+def resolver_municipio_por_cep(cep, tentativas=3, log=None):
+    """
+    Consulta a API publica ViaCEP (https://viacep.com.br) e devolve o
+    NOME OFICIAL do municipio (campo 'localidade') pra qualquer CEP
+    brasileiro valido - independente do estado, sem precisar de mapeamento
+    manual por TJ/comarca.
+
+    Pedido explicito do usuario 2026-08-07: em vez de mapear comarca por
+    comarca na mao (como foi feito pontualmente antes pra alguns TJs), usa
+    uma fonte oficial/generica por CEP. Motivador: cliente Lilian Vilas
+    Boas Vieira - a minuta descreve o endereco como "Sítio Santa Lucinda,
+    área rural do Município de Andradas" (endereco rural legitimo), mas o
+    combo 'Localidade Judicial' do eproc-TJMG so lista o nome limpo do
+    municipio ("Andradas") - a frase completa nunca bate como substring
+    de uma opcao tao mais curta. ViaCEP resolve isso devolvendo sempre o
+    nome limpo do municipio (IBGE), nunca a descricao textual da minuta.
+
+    Minimo de 3 tentativas (regra do usuario 2026-08-07: nenhuma chamada
+    de rede desiste na primeira falha), cada uma com um timeout curto.
+    Retorna None (nunca levanta excecao) se o CEP for invalido, a API
+    nao responder, ou o CEP nao existir na base dos Correios - quem chama
+    deve tratar None como "nao consegui resolver, cai pro proximo
+    fallback", nunca como erro fatal.
+    """
+    digitos = re.sub(r"\D", "", cep or "")
+    if len(digitos) != 8:
+        return None
+
+    ultimo_erro = None
+    for tentativa in range(1, max(3, tentativas) + 1):
+        try:
+            resp = requests.get(f"https://viacep.com.br/ws/{digitos}/json/", timeout=6)
+            resp.raise_for_status()
+            dados = resp.json()
+            if dados.get("erro"):
+                return None  # CEP bem formado mas nao existe na base dos Correios - nao e erro de rede, nao adianta tentar de novo
+            municipio = (dados.get("localidade") or "").strip()
+            return municipio or None
+        except Exception as e:
+            ultimo_erro = e
+            if log:
+                log(f"   AVISO: tentativa {tentativa}/{max(3, tentativas)} de resolver municipio do CEP {cep} via ViaCEP falhou: {e}")
+    if log:
+        log(f"   AVISO: nao consegui resolver o municipio do CEP {cep} via ViaCEP apos {max(3, tentativas)} tentativas: {ultimo_erro}")
+    return None
 
 
 def cep_com_final_000(cep):
@@ -66,10 +114,19 @@ def _extrair_cidade_uf_extenso(fonte):
     a posicao inicial e usada por quem chama pra fatiar o texto ANTES da
     cidade (mesma logica ja usada pra achar o bairro).
     """
+    # '(?:Estado\s+d[eoa]\s+)?' entre o separador e o nome do UF: BUG REAL
+    # confirmado ao vivo em 2026-08-07 (cliente Christian mota Garcia) -
+    # a minuta usa "Santarém, Estado do Pará" (frase completa "Estado do"
+    # entre a virgula e o nome do estado), que o regex antigo (so um
+    # separador solto) nunca batia. Sem achar o UF extenso aqui, o
+    # chamador (extrair_endereco_e_uf_de_texto) caia no fallback de
+    # procurar cidade/UF no PARAGRAFO INTEIRO, e como a minuta nao separa
+    # a qualificacao da autora do "em face de" do reu por paragrafo real,
+    # esse fallback pegava a cidade/UF do REU por engano.
     fonte_norm = _sem_acento_local(fonte)
     for nome_uf in _NOMES_UF_ORDENADOS:
         m = re.search(
-            r"([A-Z][A-ZÀ-Ú a-zà-ú'\-]*?)\s*[-/,–—]\s*" + re.escape(nome_uf) + r"\b",
+            r"([A-Z][A-ZÀ-Ú a-zà-ú'\-]*?)\s*[-/,–—]\s*(?:ESTADO\s+D[EOA]\s+)?" + re.escape(nome_uf) + r"\b",
             fonte_norm,
         )
         if m:
@@ -93,10 +150,23 @@ def _extrair_cidade_uf_extenso(fonte):
 # nao bate com nenhum TJ do catalogo) sem NENHUM aviso claro do motivo -
 # so o log generico "sem URL de TJ cadastrada para UF=None". "meio de" e
 # opcional agora.
+# '(?<!\bDr)(?<!\bDra)...' antes do '\.\s+(?=[A-ZÀ-Ú])': BUG REAL
+# confirmado ao vivo em 2026-08-07 (cliente Viviane Souza Vilas Boas) - o
+# heuristico de "fim de frase" (ponto seguido de maiuscula) disparava em
+# ABREVIACOES comuns de logradouro ("Rua Dr. Kleber Nuno Maia" - o "Dr."
+# antes do nome proprio parecia fim de frase), cortando o trecho cedo
+# demais ("Rua Dr", sem CEP/cidade/numero nenhum dentro). Isso forcava
+# extrair_endereco_e_uf_de_texto a cair no fallback de procurar cidade/UF
+# no PARAGRAFO INTEIRO (em vez de so dentro do trecho) - como a minuta nao
+# tem quebra de paragrafo real entre a qualificacao da autora e o "em face
+# de" do reu, esse fallback as vezes pegava o cidade/UF do REU (ultimo
+# match do paragrafo) em vez da autora, produzindo logradouro/bairro
+# errados (do reu, nao da cliente). Abreviacoes comuns de titulo/logradouro
+# nunca contam como fim de frase aqui.
 RE_TRECHO_ENDERECO = re.compile(
     r"residente\s+e\s+domiciliad[oa]\s*(?:a|à|no|na)?\s*(.*?)"
     r"(?:,?\s*telefone|,?\s*celular|,?\s*e-?mail|\bpor\s+(?:meio\s+de\s+)?se(?:u|us)\s+(?:procurador(?:es)?|advogad[oa]s?)"
-    r"|\.\s+(?=[A-ZÀ-Ú])|\n)",
+    r"|(?<!\bDr)(?<!\bDra)(?<!\bSr)(?<!\bSra)(?<!\bAv)(?<!\bProf)(?<!\bProfa)(?<!\bSta)(?<!\bSto)\.\s+(?=[A-ZÀ-Ú])|\n)",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -123,7 +193,20 @@ RE_NUMERO_ENDERECO = re.compile(r"n[ºo°]\.?\s*([\d.]+)", re.IGNORECASE)
 # no meio) - o usuario sugeriu procurar as duas expressoes "à causa" e "o valor de"
 # proximas uma da outra (ate 80 caracteres de distancia) e capturar o R$ que vem
 # logo depois. Bateu nas 12/12 minutas reais.
-RE_VALOR_CAUSA = re.compile(r"à\s+causa.{0,80}?o\s+valor\s+de\s*R\$\s*([\d.]+,\d{2})", re.IGNORECASE | re.DOTALL)
+#
+# '(?:\w+\s+){0,2}' entre "valor" e "de": CONFIRMADO AO VIVO 2026-08-07
+# (cliente Viviane Souza Vilas Boas) - a redacao "Dá-se à causa o valor
+# ESTIMADO de R$ 33.000,00" tem um adjetivo colado entre "valor" e "de" que
+# a versao anterior (exigia "valor de" grudado) nao cobria, retornando None
+# e derrubando o cliente inteiro em "Nao consegui extrair o valor da causa
+# da minuta". Aceita ate 2 palavras quaisquer no meio (cobre "estimado",
+# "aproximado", "atribuído" etc. sem precisar enumerar cada adjetivo usado
+# pelas diferentes minutas) - nunca exige um adjetivo especifico, so ABRE
+# espaco pra um existir.
+RE_VALOR_CAUSA = re.compile(
+    r"à\s+causa.{0,80}?o\s+valor\s+(?:\w+\s+){0,2}de\s*R\$\s*([\d.]+,\d{2})",
+    re.IGNORECASE | re.DOTALL,
+)
 
 # Foro Regional/Central: nao e mais so em Sao Paulo (confirmado em 2026-07-26/27
 # contra 12 minutas de SP - Elisa Fernandes foi pro "FORO CENTRAL" com valor
@@ -345,9 +428,34 @@ def _dividir_paragrafos(texto):
 # endereco (CEP/numero/cidade/uf/logradouro/bairro) falhar silenciosamente
 # pra TODOS os 16 reus - cada um caia em extrair_dados_reus com endereco
 # inteiro None, apesar do endereco completo estar na minuta.
+#
+# '(?:\s*\([^)]{0,150}\)|\s*,\s*operadora\s+da\s+(?:marca|plataforma)\s+comercial...)?'
+# entre o nome e o CNPJ: CONFIRMADO AO VIVO 2026-08-07 (clientes Saulo André
+# Siqueira/Kaizen-Betano e Leonardo de Carvalho/varios reus) - minutas mais
+# novas inserem um aside com o nome comercial/marca entre o nome da empresa
+# e a qualificacao, em DUAS formas distintas: parenteses ("LTDA. (operadora
+# da marca comercial "Betano"), pessoa juridica...") OU virgula ("S.A.,
+# operadora da marca comercial "LUCKBET", pessoa juridica..."). Sem esse
+# trecho opcional o regex inteiro falhava em achar o resto do padrao logo
+# apos o nome, e o reu inteiro ficava sem nenhum dado (razao social, CEP,
+# endereco - tudo None).
+#
+# 'pessoa juridica de direito privado' e 'inscrita no' viraram OPCIONAIS
+# (grupos '(?:...)?' em vez de literais obrigatorios), e 'CNPJ' aceita
+# 'sob nº' alem de so 'nº': CONFIRMADO AO VIVO 2026-08-07 (mesmo cliente
+# Leonardo, reu Hope Gaming/PlayPix: "... (operadora da plataforma
+# comercial "PlayPix"), inscrita no CNPJ sob nº ..." - sem a frase "pessoa
+# juridica de direito privado" nenhuma; cliente Lilian Vilas Boas Vieira,
+# TODOS os reus: "NOME, CNPJ nº XX.XXX.XXX/XXXX-XX, com sede na ..." - sem
+# nenhuma qualificacao entre o nome e o CNPJ). Tornar esses trechos
+# opcionais em vez de reescrever o regex pra cada variante nova evita
+# repetir o mesmo bug de "reu inteiro sem dado nenhum" a cada minuta com
+# uma redacao ligeiramente diferente.
 RE_REU_PJ = re.compile(
-    r"([A-ZÀ-Ú][A-ZÀ-Ú0-9&'\.\-\s]{2,100}?)\s*,\s*pessoa\s+jur[íi]dica\s+de\s+direito\s+privado[^.]{0,120}?"
-    r"CNPJ\s*n[ºo°]\.?\s*(\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2})"
+    r"([A-ZÀ-Ú][A-ZÀ-Ú0-9&'\.\-\s]{2,100}?)"
+    r"(?:\s*\([^)]{0,150}\)|\s*,\s*operadora\s+da\s+(?:marca|plataforma)\s+comercial\s*[^,]{0,80})?"
+    r"\s*,?\s*(?:pessoa\s+jur[íi]dica\s+de\s+direito\s+privado\s*)?(?:inscrit[ao]\s+no\s+)?"
+    r"CNPJ\s*(?:sob\s+)?n[ºo°]\.?\s*(\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2})"
     r"(?:[^.]{0,300}?com\s+sede\s+(?:n[ao]|em)\s+(.*?CEP\s*\d{2}\.?\d{3}-?\d{3}))?",
     re.IGNORECASE | re.DOTALL,
 )
@@ -371,8 +479,10 @@ RE_REU_PJ = re.compile(
 # extrair_dados_reus), com RE_REU_PJ generico servindo de fallback so pros
 # reus sem numeracao (ex.: minuta de reu unico, como Kaizen Gaming/Betano).
 RE_REU_PJ_NUMERADO = re.compile(
-    r"(?:^|\n)[ \t]*\d{1,3}[.\)][ \t]*([A-ZÀ-Ú][A-ZÀ-Ú0-9&'\.\-\s]{2,100}?)\s*,\s*pessoa\s+jur[íi]dica\s+de\s+direito\s+privado[^.]{0,120}?"
-    r"CNPJ\s*n[ºo°]\.?\s*(\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2})"
+    r"(?:^|\n)[ \t]*\d{1,3}[.\)][ \t]*([A-ZÀ-Ú][A-ZÀ-Ú0-9&'\.\-\s]{2,100}?)"
+    r"(?:\s*\([^)]{0,150}\)|\s*,\s*operadora\s+da\s+(?:marca|plataforma)\s+comercial\s*[^,]{0,80})?"
+    r"\s*,?\s*(?:pessoa\s+jur[íi]dica\s+de\s+direito\s+privado\s*)?(?:inscrit[ao]\s+no\s+)?"
+    r"CNPJ\s*(?:sob\s+)?n[ºo°]\.?\s*(\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2})"
     r"(?:[^.]{0,300}?com\s+sede\s+(?:n[ao]|em)\s+(.*?CEP\s*\d{2}\.?\d{3}-?\d{3}))?",
     re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
@@ -393,16 +503,59 @@ RE_BLOCO_REU_NUMERADO = re.compile(
 )
 RE_CNPJ_TEXTO = re.compile(r"\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}")
 
+# Ancora que sempre precede a lista de reus, logo apos a qualificacao da
+# autora - observacao do usuario 2026-08-07, confirmada contra as 5 minutas
+# reais em carteira (todas tem literalmente "em face de:" nessa posicao,
+# tipicamente dentro dos primeiros ~2000 caracteres do documento).
+RE_EM_FACE_DE = re.compile(r"em\s+face\s+de\s*:?", re.IGNORECASE)
+
+# Janela generosa a partir de "em face de" onde a lista de reus efetivamente
+# mora. CONFIRMADO AO VIVO 2026-08-07: CNPJs de TERCEIROS mencionados so no
+# corpo do pedido (instituicoes financeiras da propria AUTORA, oficiadas
+# pro SISBAJUD - ex.: Nubank/cliente Lilian, Banco Inter/cliente Viviane)
+# ficam a ~22-27 mil caracteres de "em face de", enquanto o maior bloco real
+# de reus observado (16 reus, cliente Lilian) termina antes dos 3 mil
+# caracteres. 10 mil caracteres da uma folga generosa (~3.5x o maior caso
+# real) sem nunca alcancar esses CNPJs de terceiro.
+_TAMANHO_JANELA_REUS = 10000
+
+
+def _texto_secao_reus(texto):
+    """
+    Recorta o texto a partir da primeira ocorrencia de "em face de" ate
+    _TAMANHO_JANELA_REUS caracteres depois - fora dessa janela, nenhum CNPJ
+    deve virar reu (e sempre mencao de terceiro no corpo do pedido, nunca
+    parte). Se a ancora nao for encontrada (minuta com redacao diferente),
+    devolve o texto inteiro sem cortar - preserva o comportamento anterior
+    em vez de arriscar cortar reus de verdade fora da janela.
+    """
+    m = RE_EM_FACE_DE.search(texto or "")
+    if not m:
+        return texto or ""
+    return texto[m.start():m.start() + _TAMANHO_JANELA_REUS]
+
 
 def extrair_cnpjs_reus(texto):
     """Retorna somente os CNPJs das partes efetivamente enumeradas.
 
-    Quando ha blocos ``Nº RÉU``, usa apenas o PRIMEIRO CNPJ de cada bloco.
-    Os demais CNPJs do mesmo bloco sao referencias explicativas e nunca
-    podem ser promovidos automaticamente a partes.  Para modelos antigos,
-    sem essa estrutura, preserva o fallback historico de todos os CNPJs.
+    Primeiro recorta o texto pra secao de reus (ver _texto_secao_reus) -
+    unica trava que protege TODAS as estrategias abaixo (inclusive o
+    fallback historico) contra CNPJ de terceiro citado so no corpo do
+    pedido (ex.: instituicao financeira da autora, oficiada pro SISBAJUD).
+
+    Dentro dessa secao: quando ha blocos ``Nº RÉU``, usa apenas o PRIMEIRO
+    CNPJ de cada bloco - os demais CNPJs do mesmo bloco sao referencias
+    explicativas e nunca podem ser promovidos automaticamente a partes.
+    Na ausencia desse formato, tenta o item de lista numerada "N. NOME...,
+    CNPJ..." (ver RE_REU_PJ_NUMERADO). So cai no fallback historico (todos
+    os CNPJs da secao) se NENHUMA das duas estruturas numeradas for
+    encontrada (minutas de reu unico, sem numeracao nenhuma - ex.: cliente
+    Viviane Souza Vilas Boas, "em face de:\\n SORTENABET GAMING...", sem
+    "1." na frente).
     """
-    blocos = list(RE_BLOCO_REU_NUMERADO.finditer(texto or ""))
+    secao = _texto_secao_reus(texto)
+
+    blocos = list(RE_BLOCO_REU_NUMERADO.finditer(secao))
     if blocos:
         resultado = []
         for bloco in blocos:
@@ -411,7 +564,18 @@ def extrair_cnpjs_reus(texto):
                 resultado.append(encontrados[0])
         if resultado:
             return resultado
-    return list(dict.fromkeys(RE_CNPJ_TEXTO.findall(texto or "")))
+
+    itens_numerados = list(RE_REU_PJ_NUMERADO.finditer(secao))
+    if itens_numerados:
+        resultado = []
+        for item in itens_numerados:
+            cnpj = item.group(2)
+            if cnpj and cnpj not in resultado:
+                resultado.append(cnpj)
+        if resultado:
+            return resultado
+
+    return list(dict.fromkeys(RE_CNPJ_TEXTO.findall(secao)))
 
 
 def _razao_social_bloco_numerado(bloco):
@@ -690,7 +854,25 @@ def extrair_endereco_e_uf_de_texto(texto):
 
         if pos_inicio_cidade is not None:
             segmentos_antes = [s.strip(" .") for s in fonte[:pos_inicio_cidade].split(",")]
-            segmentos_antes = [s for s in segmentos_antes if s]
+            # Descarta qualquer segmento que seja cabecalho/rodape do
+            # proprio escritorio vazado por quebra de pagina no meio do
+            # endereco - MESMO filtro ja usado no lado do reu (ver
+            # extrair_dados_reus/_dados_do_bloco_reu). BUG REAL confirmado
+            # ao vivo em 2026-08-07 (cliente Viviane Souza Vilas Boas,
+            # eproc-TJSP): sem esse filtro aqui (so existia pro reu), o
+            # logradouro do AUTOR virou literalmente "TORRES & VIANA
+            # ADVOGADOS ASSOCIADOS" - o campo de Logradouro do cadastro de
+            # Pessoa Fisica ficou com o nome do proprio escritorio em vez
+            # do endereco real da cliente. O eproc so acusou via alert()
+            # de "Tamanho do campo excedido" (o nome do escritorio e mais
+            # longo que o limite do campo), mas o dado errado ja tinha
+            # sido digitado - a validacao de tamanho so evitou o pior por
+            # coincidencia, nunca detectaria um vazamento de texto mais
+            # curto que o limite.
+            segmentos_antes = [
+                s for s in segmentos_antes
+                if s and not re.search(r"ADVOGADOS ASSOCIADOS|OAB[/ ]|P[ÁA]G\.\s*\d", s, re.IGNORECASE)
+            ]
             if segmentos_antes:
                 logradouro_bruto = segmentos_antes[0]
                 if logradouro_bruto and re.search(r"[A-Za-zÀ-ú]", logradouro_bruto):

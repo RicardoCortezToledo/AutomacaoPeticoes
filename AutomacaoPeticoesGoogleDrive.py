@@ -782,6 +782,21 @@ class AutomacaoDriveApp(ctk.CTk):
             height=42, command=self._salvar_configuracoes,
         ).pack(side="right")
 
+        # Label "SALVO!" (pedido explicito do usuario 2026-08-07): aparece
+        # na mesma linha do botao Salvar, mas colada na borda ESQUERDA do
+        # frame_rodape (lado oposto ao botao, que fica na borda direita) -
+        # em vez de messagebox bloqueante + navegar pra tela inicial. Fica
+        # SEMPRE empacotada (pack() uma unica vez aqui, com side="left") -
+        # mostrar/esconder e feito so trocando o texto (texto vazio nao
+        # ocupa espaco visivel), nunca chamando pack()/pack_forget() de
+        # novo (reempacotar dinamicamente depois do layout inicial ja
+        # montado bagunçava a posicao - bug real observado ao vivo).
+        self.lbl_salvo_config = ctk.CTkLabel(
+            frame_rodape, text="", font=ctk.CTkFont(size=18, weight="bold"),
+            text_color="#4ADE80",
+        )
+        self.lbl_salvo_config.pack(side="left")
+
         # Ordem de empacotamento pensada de proposito (ver comentario no
         # topo do metodo): card_zap no topo, frame_rodape/card_ordem fixos
         # embaixo (frame_rodape primeiro pra ficar na base de tudo, card_ordem
@@ -881,6 +896,7 @@ class AutomacaoDriveApp(ctk.CTk):
         self._redesenhar_listbox_ordem_config()
         self._atualizar_estado_lista_config()
 
+        self.lbl_salvo_config.configure(text="")
         self.painel_imagem.pack_forget()
         self.painel_memo.pack_forget()
         self.painel_config.pack(fill="both", expand=True)
@@ -897,10 +913,7 @@ class AutomacaoDriveApp(ctk.CTk):
         configuracoes.salvar_configuracoes(novo_config)
         extrair_endereco.salvar_catalogo_tj(self._catalogo_config)
         self.log("OK: configurações salvas (contato WhatsApp, catálogo de sites e ordem de prioridade).")
-        messagebox.showinfo("Configurações", "Salvo!")
-
-        self.painel_config.pack_forget()
-        self.painel_imagem.pack(fill="both", expand=True)
+        self.lbl_salvo_config.configure(text="SALVO!")
 
     def sair_do_sistema(self):
         """Fecha o aplicativo imediatamente - unica forma de encerrar alem do X da janela."""

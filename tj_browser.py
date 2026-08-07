@@ -922,7 +922,17 @@ def enviar_e_classificar_documentos_esaj(driver, pasta_cliente, log=print):
                         f"usando imediatamente o fallback '{tipos[indice + 1]}'."
                     )
         else:
-            log(f"  AVISO: '{nome}' nao bate com nenhum padrao conhecido - Tipo do documento nao foi definido.")
+            # Pedido explicito do usuario 2026-08-07: documento sem
+            # mapeamento fixo NAO fica mais sem 'Tipo do documento' (antes
+            # so logava aviso e seguia sem classificar) - tenta 'Outros'
+            # como fallback generico, igual ja acontece no eproc
+            # (TIPO_OUTROS_DOCUMENTOS) e no Projudi (CLASSIFICACAO_DOCUMENTOS_PROJUDI).
+            # classificar_documento_esaj ja falha graciosamente (so loga
+            # AVISO, nunca levanta excecao) se 'Outros' nao existir/nao
+            # bater no catalogo deste tribunal e-SAJ especifico.
+            log(f"  AVISO: '{nome}' nao bate com nenhum padrao conhecido - tentando fallback 'Outros'.")
+            if not classificar_documento_esaj(driver, nome, "Outros", log=log, timeout=8, max_tentativas=1):
+                log(f"  AVISO: fallback 'Outros' tambem nao confirmou para '{nome}' - Tipo do documento nao foi definido.")
 
     validar_classificacao_documentos_esaj(
         driver,

@@ -68,6 +68,7 @@ import tj_browser
 import verificar_minuta
 import verificar_pdf
 import whatsapp_client
+from selenium.common.exceptions import UnexpectedAlertPresentException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
@@ -167,11 +168,72 @@ RE_CARACTER_INVALIDO_ARQUIVO = re.compile(r"[^A-Za-z0-9 _\-.]")
 # (sem a parte) quanto pra extrair o numero da parte pra ordenar o upload.
 RE_NOME_ARQUIVO_PARTE = re.compile(r"\s*\(parte\s+(\d+)\s+de\s+\d+\)", re.IGNORECASE)
 
+# Mesma coisa que RE_NOME_ARQUIVO_PARTE, mas tambem captura o TOTAL de partes
+# (grupo 2) - usado por _excluir_esquemas_de_parte_antigos pra distinguir
+# "(parte 1 de 2)" de "(parte 1 de 4)" como dois PARCELAMENTOS diferentes do
+# mesmo documento base, nao a mesma parte.
+RE_NOME_ARQUIVO_PARTE_TOTAL = re.compile(r"\(parte\s+(\d+)\s+de\s+(\d+)\)", re.IGNORECASE)
+
 
 def _numero_parte_arquivo(nome):
     """Numero da parte em 'Nome (parte N de M).pdf' (int), ou 0 se o arquivo nao for dividido em partes."""
     m = RE_NOME_ARQUIVO_PARTE.search(nome)
     return int(m.group(1)) if m else 0
+
+
+def _excluir_esquemas_de_parte_antigos(todos_pdfs, pasta_cliente):
+    """
+    Quando o escritorio reparcela um documento (ex.: 'Prints das
+    Plataformas' de 2 partes de ~6MB pra 4 partes de ~3MB, porque 6MB
+    estourava o limite de 4MB do Projudi - confirmado ao vivo 2026-08-07,
+    cliente Guido Ricardo Moro dos Santos), a pasta local acumula os
+    arquivos do parcelamento ANTIGO junto com os do NOVO, porque o sync do
+    Drive so baixa/atualiza (nunca apaga arquivo local removido no Drive -
+    ver drive_client.baixar_pasta_recursiva). Sem este filtro,
+    'nomes_com_partes_existentes' (mais abaixo) so exclui o arquivo
+    ORIGINAL nao dividido pelo nome base exato - "(parte 1 de 2)" e
+    "(parte 1 de 4)" tem nomes DIFERENTES entre si, entao os DOIS
+    parcelamentos passavam e todas as 6 partes eram enviadas juntas,
+    reproduzindo o mesmo erro "Tamanho maximo de arquivo excedido" do
+    parcelamento antigo que deveria ter sido substituido.
+
+    Agrupa os arquivos por (nome base sem o sufixo de parte, total M) e,
+    quando um mesmo nome base tem MAIS DE UM valor de M presente, mantem
+    só o esquema mais RECENTE (maior mtime local - que reflete o
+    'modifiedTime' do Drive desde a mudanca de 2026-08-07 em
+    drive_client.baixar_arquivo) e descarta os arquivos dos demais
+    esquemas por completo (nem viram 'nomes_com_partes_existentes', nem
+    'nomes_pdf_upload' - agem como se nao existissem na pasta).
+    """
+    esquemas_por_base = {}
+    for nome in todos_pdfs:
+        m = RE_NOME_ARQUIVO_PARTE_TOTAL.search(nome)
+        if not m:
+            continue
+        total = int(m.group(2))
+        base = RE_NOME_ARQUIVO_PARTE.sub("", nome)
+        esquemas_por_base.setdefault(base, {}).setdefault(total, []).append(nome)
+
+    excluidos = set()
+    for base, esquemas in esquemas_por_base.items():
+        if len(esquemas) <= 1:
+            continue
+        mtime_por_esquema = {
+            total: max(os.path.getmtime(os.path.join(pasta_cliente, n)) for n in nomes)
+            for total, nomes in esquemas.items()
+        }
+        total_mais_recente = max(mtime_por_esquema, key=mtime_por_esquema.get)
+        for total, nomes in esquemas.items():
+            if total != total_mais_recente:
+                excluidos.update(nomes)
+        log(
+            f"   AVISO: '{base.strip()}' tem mais de um parcelamento em disco "
+            f"({sorted(esquemas)} partes) - mantendo só o esquema de {total_mais_recente} "
+            f"parte(s) (mais recente); ignorando {sorted(n for t in esquemas if t != total_mais_recente for n in esquemas[t])}.",
+            "WARNING",
+        )
+
+    return [n for n in todos_pdfs if n not in excluidos]
 
 # Numero de processo no padrao CNJ (NNNNNNN-DD.AAAA.J.TR.OOOO), usado pra
 # extrair o numero da tela de confirmacao pos-protocolo.
@@ -219,7 +281,48 @@ def detectar_etapa_atual(driver):
     advogado completa manualmente uma etapa que travou (ver
     aguardar_retomada_manual). Retorna None se nao reconhecer a tela atual.
     """
-    titulo = driver.title
+    # BUG REAL confirmado ao vivo em 2026-08-07 (eproc-TJSP, cliente
+    # Christian mota Garcia, duas ocorrencias distintas no mesmo dia -
+    # "Não existe registro de pessoa com o CPF informado" e depois
+    # "Tamanho do campo excedido (máximo 50 caracteres)"): esta funcao e
+    # chamada pelo orquestrador logo apos qualquer falha, como parte da
+    # RECUPERACAO/diagnostico do cliente - se um alert() JS nativo ficou
+    # aberto na pagina, 'driver.title' levanta
+    # UnexpectedAlertPresentException, transformando uma falha
+    # RECUPERAVEL de um unico cliente em um crash do pipeline inteiro (a
+    # excecao nao tratada subia ate executar_pipeline).
+    #
+    # UMA unica tentativa de fechar o alerta NAO bastou na pratica (2a
+    # ocorrencia real: o dismiss rodou, mas 'driver.title' logo em
+    # seguida ainda pegou UnexpectedAlertPresentException - ou um segundo
+    # alerta em fila, ou uma race condition no proprio driver). Pedido
+    # explicito do usuario 2026-08-07: minimo de 3 tentativas antes de
+    # desistir. Cada tentativa fecha qualquer alerta pendente E so
+    # considera sucesso quando 'driver.title' realmente retornar sem
+    # levantar excecao.
+    titulo = None
+    ultimo_erro_titulo = None
+    for tentativa in range(1, 4):
+        try:
+            alerta = driver.switch_to.alert
+            texto_alerta = alerta.text
+            alerta.accept()
+            log(f"   AVISO: alerta JS deixado aberto foi fechado antes de detectar a etapa (tentativa {tentativa}/3): '{texto_alerta}'")
+            time.sleep(0.3)
+        except Exception:
+            pass
+        try:
+            titulo = driver.title
+            break
+        except Exception as e:
+            ultimo_erro_titulo = e
+            log(f"   AVISO: tentativa {tentativa}/3 de ler o titulo da pagina falhou: {_mensagem_curta(e)}")
+            time.sleep(0.5)
+
+    if titulo is None:
+        log(f"   AVISO: nao consegui ler o titulo da pagina apos 3 tentativas: {_mensagem_curta(ultimo_erro_titulo)}")
+        return None
+
     for numero in (1, 2, 3, 4, 5):
         if f"{numero} de 5" in titulo:
             return numero
@@ -434,6 +537,7 @@ def coletar_dados_cliente(pasta_cliente):
     # sanitizado (removido) por _preparar_arquivos_upload antes de enviar,
     # igual acontece com parenteses/outros caracteres invalidos.
     todos_pdfs = [n for n in os.listdir(pasta_cliente) if n.lower().endswith(".pdf")]
+    todos_pdfs = _excluir_esquemas_de_parte_antigos(todos_pdfs, pasta_cliente)
     tem_minuta_conferida = any(
         "MINUTA" in verificar_minuta._sem_acento(n) and n.startswith("🔵") for n in todos_pdfs
     )
@@ -1027,6 +1131,23 @@ def preencher_etapa1(driver, dados):
             opcoes_local, dados["cidade"]
         )
 
+    # Fallback pelo MUNICIPIO OFICIAL do CEP (ViaCEP), quando a cidade
+    # extraida da minuta nao bate com nenhuma opcao do combo. Pedido
+    # explicito do usuario 2026-08-07, depois de um caso real (cliente
+    # Lilian Vilas Boas Vieira): a minuta descreve o endereco como "área
+    # rural do Município de Andradas" (frase legitima e completa, mas bem
+    # mais longa que o nome limpo "Andradas" listado no combo) - nenhuma
+    # substring bate. Em vez de mapear comarca por comarca na mao, resolve
+    # o nome OFICIAL do municipio pelo CEP (fonte generica, vale pra
+    # qualquer UF) e tenta o mesmo casamento de novo com esse nome limpo.
+    if not alvo_local and dados.get("cep_autor"):
+        municipio_cep = extrair_endereco.resolver_municipio_por_cep(dados["cep_autor"], log=log)
+        if municipio_cep and verificar_minuta._sem_acento(municipio_cep).upper() != verificar_minuta._sem_acento(dados["cidade"] or "").upper():
+            alvo_local = _escolher_localidade_eproc_por_cidade(opcoes_local, municipio_cep)
+            if alvo_local:
+                log(f"Localidade casada pelo municipio oficial do CEP {dados['cep_autor']} (ViaCEP): '{municipio_cep}' "
+                    f"(minuta descrevia a cidade como '{dados['cidade']}').")
+
     if not alvo_local:
         raise RuntimeError(
             f"Nao encontrei a Localidade Judicial para cidade='{dados['cidade']}' "
@@ -1144,11 +1265,31 @@ def _buscar_e_incluir_assunto(driver, texto_assunto, codigo_esperado, log, timeo
     depois que o codigo realmente apareceu na tabela de "Assuntos
     selecionados" (fecha uma race condition - ver preencher_etapa2).
     """
-    campo = driver.find_element(By.ID, "txtFiltroPesquisa")
-    campo.clear()
-    campo.send_keys(texto_assunto)
-    driver.find_element(By.ID, "btnFiltrar").click()
-    log(f"Busca por assunto '{texto_assunto}' filtrada - aguardando a arvore (jstree) carregar...")
+    # Pedido explicito do usuario 2026-08-07: minimo de 3 tentativas de
+    # formas diferentes antes de desistir - nunca so uma unica passada de
+    # filtro/leitura da arvore. Cada tentativa refaz o filtro do zero
+    # (nao reusa referencias de elemento antigas, que podem ter ficado
+    # stale se o jstree recriou o DOM entre tentativas) e da uma folga
+    # crescente pro AJAX/jstree carregar.
+    candidatos = None
+    ultimo_erro_filtro = None
+    for tentativa_filtro in range(1, 4):
+        try:
+            campo = driver.find_element(By.ID, "txtFiltroPesquisa")
+            campo.clear()
+            campo.send_keys(texto_assunto)
+            driver.find_element(By.ID, "btnFiltrar").click()
+            log(f"Busca por assunto '{texto_assunto}' filtrada (tentativa {tentativa_filtro}/3) - aguardando a arvore (jstree) carregar...")
+            if tentativa_filtro > 1:
+                time.sleep(1.0 * tentativa_filtro)  # folga crescente pra AJAX lento
+            break
+        except Exception as e:
+            ultimo_erro_filtro = e
+            log(f"   AVISO: tentativa {tentativa_filtro}/3 de filtrar assunto '{texto_assunto}' falhou: {_mensagem_curta(e)}")
+            time.sleep(0.5)
+    else:
+        log(f"   AVISO: nao consegui nem filtrar a arvore de assuntos por '{texto_assunto}' apos 3 tentativas: {_mensagem_curta(ultimo_erro_filtro)}")
+        return None
 
     codigo = None
 
@@ -1164,17 +1305,76 @@ def _buscar_e_incluir_assunto(driver, texto_assunto, codigo_esperado, log, timeo
             pass
 
     if not codigo:
-        def _qualquer_codigo_disponivel(d):
-            return d.execute_script(
-                "var els = document.querySelectorAll(\"[id^='imgIncluir']\");"
-                "return els.length ? els[0].id.substring('imgIncluir'.length) : null;"
-            )
+        # JS coleta TODOS os "imgIncluirNNN" visiveis apos o filtro, com o
+        # caminho completo da arvore (li > a de cada ancestral) e se o
+        # proprio no e um MATCH real da busca (classe 'jstree-search',
+        # convencao padrao do plugin de busca do jstree) ou so uma pasta
+        # ancestral mostrada pra dar contexto ao resultado.
+        #
+        # BUG REAL confirmado ao vivo em 2026-08-07 (cliente Andreza Souza
+        # Rocha, eproc-TJMG): a versao anterior pegava cegamente o
+        # PRIMEIRO "[id^='imgIncluir']" em ordem de DOM - como pastas
+        # ancestrais (ex.: "Licenças", categoria pai) tambem tem esse
+        # icone disponivel e aparecem ANTES de seus filhos no DOM, a busca
+        # por "Jogo" as vezes incluia a pasta "Licenças, Atos
+        # Administrativos, Direito Administrativo..." em vez da folha real
+        # "Jogo e Aposta" (Direito Civil) - GOL, mas o assunto errado,
+        # levando a competencia pra um ramo nao-civel e travando a
+        # validacao de Competencia logo em seguida. Agora so considera
+        # candidatos que sao MATCH de verdade da busca (nao ancestral de
+        # contexto); entre eles, prefere o que tem "CIVIL" no caminho
+        # completo (regra universal do projeto: Jogo/Jogo e Aposta sempre
+        # vai pra Vara Civel) - so cai pro primeiro match generico se
+        # nenhum caminho "civil" existir.
+        js_candidatos = """
+            var els = Array.from(document.querySelectorAll("[id^='imgIncluir']"));
+            return els.map(function(el) {
+                var codigo = el.id.substring('imgIncluir'.length);
+                var li = el.closest('li');
+                var eMatch = false;
+                var partes = [];
+                var atual = li;
+                while (atual) {
+                    var a = atual.querySelector(':scope > a, :scope > .jstree-anchor');
+                    if (a) {
+                        if (a.className && a.className.indexOf('jstree-search') !== -1) { eMatch = true; }
+                        partes.unshift(a.textContent.trim());
+                    }
+                    var pai = atual.parentElement;
+                    atual = pai ? pai.closest('li') : null;
+                }
+                return {codigo: codigo, match: eMatch, caminho: partes.join(' > ')};
+            });
+        """
 
-        try:
-            codigo = WebDriverWait(driver, timeout_generico).until(_qualquer_codigo_disponivel)
-        except Exception:
-            log(f"   AVISO: nenhum assunto disponivel pra incluir apareceu pra '{texto_assunto}'.")
+        def _candidatos_disponiveis(d):
+            resultado = d.execute_script(js_candidatos)
+            return resultado if resultado else None
+
+        # Minimo de 3 tentativas (pedido explicito do usuario 2026-08-07):
+        # cada uma reexecuta o WebDriverWait do zero, cobrindo tanto o
+        # jstree ainda renderizando quanto qualquer StaleElementReference/
+        # alerta pontual que derrube a tentativa anterior.
+        candidatos = None
+        ultimo_erro_candidatos = None
+        for tentativa_busca in range(1, 4):
+            try:
+                candidatos = WebDriverWait(driver, timeout_generico).until(_candidatos_disponiveis)
+                break
+            except Exception as e:
+                ultimo_erro_candidatos = e
+                log(f"   AVISO: tentativa {tentativa_busca}/3 de achar assunto disponivel pra '{texto_assunto}' falhou: {_mensagem_curta(e)}")
+        if candidatos is None:
+            log(f"   AVISO: nenhum assunto disponivel pra incluir apareceu pra '{texto_assunto}' apos 3 tentativas.")
             return None
+
+        matches_reais = [c for c in candidatos if c.get("match")] or candidatos
+        escolhido = next(
+            (c for c in matches_reais if "CIVIL" in verificar_minuta._sem_acento(c.get("caminho", "")).upper()),
+            matches_reais[0],
+        )
+        codigo = escolhido["codigo"]
+        log(f"   Assunto candidato escolhido pra '{texto_assunto}': '{escolhido.get('caminho')}' (codigo={codigo}).")
 
     # O icone de incluir so fica visivel no hover (CSS) - clicar via
     # Selenium falha ("Escolha um assunto"); chamar a funcao JS direto
@@ -1204,6 +1404,23 @@ def _confirmar_inclusao_assunto_se_necessario(driver, log, timeout=3):
         log("OK: botao 'Incluir' (confirmacao extra do assunto, ex.: TJRJ) clicado.")
     except Exception:
         log("OK: nenhuma confirmacao extra de assunto necessaria (ex.: TJSP) - seguindo direto pra 'Proxima'.")
+
+
+def _pagina_tem_erro_duplicidade_eproc(driver):
+    """
+    True se a pagina atual e a tela de erro NATIVA do eProc "A combinacao
+    entre LOCALIDADE, CLASSE, ASSUNTO e COMPETENCIA nao pode resultar em
+    mais do que uma ocorrencia" (visto ao vivo 2026-08-07, eproc-TJMG,
+    cliente Lilian Vilas Boas Vieira) - um bloqueio do BACKEND quando ha
+    mais de um registro de roteamento pra essa combinacao na comarca, nao
+    um erro de preenchimento que a automacao possa corrigir preenchendo
+    algo diferente no formulario.
+    """
+    try:
+        texto = verificar_minuta._sem_acento(driver.find_element(By.TAG_NAME, "body").text).lower()
+    except Exception:
+        return False
+    return "nao pode resultar em mais do que uma ocorrencia" in texto
 
 
 def preencher_etapa2(driver):
@@ -1280,111 +1497,134 @@ def preencher_etapa2(driver):
         f"'{termo_incluido}', codigo incluido={incluido}."
     )
 
+    # BUG REAL confirmado ao vivo em 2026-08-02 (eproc-TJMG, cliente
+    # Andreza Souza Rocha): "Cível" sem acento vira "CIVEL" (com E), NAO
+    # "CIVIL" (com I) - sao palavras portuguesas DIFERENTES ("cível" =
+    # relativo a causas civeis; "civil" = adjetivo generico, so aparece em
+    # frases como "Direito Civil"/"Responsabilidade Civil"). Aceita as
+    # duas grafias, e rejeita qualquer especializacao proibida.
+    termos_competencia_proibidos = (
+        "FAMILIA", "ORFAOS", "SUCESSOES", "INFANCIA", "JUIZADO"
+    )
+
+    def _competencia_e_civel(texto):
+        norm = verificar_minuta._sem_acento(texto or "").upper()
+        return ("CIVIL" in norm or "CIVEL" in norm) and not any(
+            termo in norm for termo in termos_competencia_proibidos
+        )
+
     sel_comp = Select(WebDriverWait(driver, 10).until(
         EC.presence_of_element_located((By.ID, "selNumCodCompetencia"))
     ))
+    opcoes_comp_todas = [(o.get_attribute("value"), o.text) for o in sel_comp.options]
+    opcoes_comp = [
+        (valor, texto)
+        for valor, texto in opcoes_comp_todas
+        if valor and texto.strip() and not any(
+            termo in verificar_minuta._sem_acento(texto).upper()
+            for termo in termos_competencia_proibidos
+        )
+    ]
 
-    # O eProc pode auto-selecionar a Competencia a partir do assunto. Isso
-    # nao e confiavel: um fallback antigo chegou a produzir "Orfaos e
-    # Sucessoes". So aceita uma pre-selecao cujo texto seja explicitamente
-    # Civil/Civel e que nao contenha especializacao proibida.
+    # Monta a lista de candidatos de Competencia em ORDEM de preferencia:
+    # 1) a que o proprio eProc ja tiver auto-selecionado a partir do
+    #    assunto (se for civel valida) - isso nao e sempre confiavel (um
+    #    fallback antigo chegou a produzir "Orfaos e Sucessoes"), so entra
+    #    na lista se passar em '_competencia_e_civel'.
+    # 2) demais opcoes civeis seguras, na mesma ordem de termos usada
+    #    antes ("Cível" forma padrao > "Responsabilidade Civil", visto ao
+    #    vivo no eproc-TJSC pro assunto 'Indenizacao por dano material' >
+    #    "Civil" generico, ultimo recurso).
+    # Guarda TODAS como fallback: o erro nativo do eProc "a combinacao
+    # entre Localidade, Classe, Assunto e Competencia nao pode resultar em
+    # mais do que uma ocorrencia" (visto ao vivo 2026-08-07, cliente
+    # Lilian Vilas Boas Vieira) e um bloqueio do BACKEND quando a
+    # Competencia escolhida tem mais de um registro de roteamento pra essa
+    # Localidade+Classe+Assunto - trocar pra outra Competencia civel e a
+    # unica correcao possivel pela tela.
+    candidatos_valor_comp = []
     selecionada = sel_comp.first_selected_option
     valor_atual = selecionada.get_attribute("value")
     ja_preenchida = bool(valor_atual) and valor_atual not in ("-1", "0") and not selecionada.text.strip().lower().startswith("selecione")
+    if ja_preenchida and _competencia_e_civel(selecionada.text):
+        candidatos_valor_comp.append(valor_atual)
+        log(f"Competencia auto-selecionada pelo eProc foi validada como civel: '{selecionada.text}'.")
 
-    if ja_preenchida:
-        competencia_norm = verificar_minuta._sem_acento(selecionada.text).upper()
-        if "CIVIL" not in competencia_norm or any(
-            termo in competencia_norm
-            for termo in ("FAMILIA", "ORFAOS", "SUCESSOES", "INFANCIA", "JUIZADO")
-        ):
-            log(
-                "BLOQUEIO: o eProc auto-selecionou competencia incompatível "
-                f"com a acao civil comum: '{selecionada.text}'. Nao vou avancar.",
-                "ERROR",
-            )
-            return False
-        log(
-            "Competencia auto-selecionada pelo eProc foi validada como civel: "
-            f"'{selecionada.text}'."
-        )
-    else:
-        # O VALUE da opcao "Civel" varia por tribunal (ex.: '114' no
-        # eproc-TJSP, mas nao existe esse value no eproc-TJSC) - seleciona
-        # pelo TEXTO da opcao, nunca por um value fixo. Tenta VARIOS termos
-        # candidatos em ordem (exato primeiro, depois substring), pois o
-        # texto das opcoes varia bastante por tribunal/assunto:
-        #   1. "Cível" - forma padrao (ex.: eproc-TJSP).
-        #   2. "Responsabilidade Civil" - confirmado ao vivo no eproc-TJSC
-        #      pro assunto 'Indenizacao por dano material' (categoria pai
-        #      do assunto na arvore e literalmente 'Responsabilidade
-        #      civil (0220)'): as opcoes disponiveis sao "Civil -
-        #      Responsabilidade Civil"/"Civil - Cumprimento de Sentença"/
-        #      "Civil - Execução de Título Extrajudicial" - nenhuma tem
-        #      "Cível" (escrito com E), so "Civil" (com I), entao o termo
-        #      1 sozinho NUNCA bateria aqui.
-        #   3. "Civil" - fallback bem generico (ultimo recurso).
-        termos_competencia_proibidos = (
-            "FAMILIA", "ORFAOS", "SUCESSOES", "INFANCIA", "JUIZADO"
-        )
-        opcoes_comp_todas = [(o.get_attribute("value"), o.text) for o in sel_comp.options]
-        opcoes_comp = [
-            (valor, texto)
-            for valor, texto in opcoes_comp_todas
-            if not any(
-                termo in verificar_minuta._sem_acento(texto).upper()
-                for termo in termos_competencia_proibidos
-            )
-        ]
-        candidatos_termo_competencia = ("Cível", "Responsabilidade Civil", "Civil")
-        valor_comp = None
-        for termo in candidatos_termo_competencia:
-            alvo_norm = verificar_minuta._sem_acento(termo)
-            valor_comp = next((v for v, t in opcoes_comp if verificar_minuta._sem_acento(t) == alvo_norm), None)
-            if not valor_comp:
-                candidatos = [(v, t) for v, t in opcoes_comp if t.strip() and alvo_norm in verificar_minuta._sem_acento(t)]
-                if candidatos:
-                    valor_comp = candidatos[0][0]
-            if valor_comp:
-                log(f"Competencia casada pelo termo '{termo}'.")
-                break
+    for termo in ("Cível", "Responsabilidade Civil", "Civil"):
+        alvo_norm = verificar_minuta._sem_acento(termo)
+        valor_comp = next((v for v, t in opcoes_comp if verificar_minuta._sem_acento(t) == alvo_norm), None)
         if not valor_comp:
-            log(f"AVISO: nenhuma opcao de Competencia civel encontrada. Opcoes seguras: {opcoes_comp}", "ERROR")
-            return False
-        sel_comp.select_by_value(valor_comp)
-        competencia_confirmada = sel_comp.first_selected_option.text
-        competencia_confirmada_norm = verificar_minuta._sem_acento(
-            competencia_confirmada
-        ).upper()
-        if "CIVIL" not in competencia_confirmada_norm or any(
-            termo in competencia_confirmada_norm
-            for termo in termos_competencia_proibidos
-        ):
+            achados = [v for v, t in opcoes_comp if alvo_norm in verificar_minuta._sem_acento(t)]
+            valor_comp = achados[0] if achados else None
+        if valor_comp and valor_comp not in candidatos_valor_comp:
+            candidatos_valor_comp.append(valor_comp)
+    for valor, _texto in opcoes_comp:
+        if valor not in candidatos_valor_comp:
+            candidatos_valor_comp.append(valor)
+
+    if not candidatos_valor_comp:
+        log(f"AVISO: nenhuma opcao de Competencia civel encontrada. Opcoes seguras: {opcoes_comp}", "ERROR")
+        return False
+
+    max_tentativas = min(3, len(candidatos_valor_comp))
+    for tentativa, valor_comp in enumerate(candidatos_valor_comp[:max_tentativas], start=1):
+        sel_comp = Select(WebDriverWait(driver, 10).until(
+            EC.presence_of_element_located((By.ID, "selNumCodCompetencia"))
+        ))
+        if sel_comp.first_selected_option.get_attribute("value") != valor_comp:
+            sel_comp.select_by_value(valor_comp)
+        texto_comp = sel_comp.first_selected_option.text
+        if not _competencia_e_civel(texto_comp):
+            log(f"AVISO: Competencia '{texto_comp}' nao e civel comum - pulando esse candidato.", "ERROR")
+            continue
+        log(
+            f"Competencia civel selecionada e confirmada (tentativa {tentativa}/{max_tentativas}): "
+            f"'{texto_comp}' (value='{valor_comp}')."
+        )
+
+        driver.find_element(By.ID, "sbmProcessoEtapa2").click()
+        log("'Proxima >' (etapa 2) clicado.")
+
+        try:
+            WebDriverWait(driver, 15).until(
+                lambda d: "3 de 5" in d.title or _pagina_tem_erro_duplicidade_eproc(d)
+            )
+        except Exception:
             log(
-                f"BLOQUEIO: Competencia selecionada nao e civel comum: "
-                f"'{competencia_confirmada}'. Nao vou avancar.",
+                "AVISO: cliquei em 'Proxima' na etapa 2/5 (Assuntos), mas a pagina nao avancou pra etapa 3/5 - "
+                "pode ser lentidao do eproc ou algo na tela que a automacao nao reconhece.",
                 "ERROR",
             )
             return False
-        log(
-            f"Competencia civel selecionada e confirmada: "
-            f"'{competencia_confirmada}' (value='{valor_comp}')."
-        )
 
-    driver.find_element(By.ID, "sbmProcessoEtapa2").click()
-    log("'Proxima >' (etapa 2) clicado.")
+        if "3 de 5" in driver.title:
+            log(f"OK: chegou na etapa 3/5. Titulo: {driver.title}")
+            return True
 
-    try:
-        WebDriverWait(driver, 15).until(EC.title_contains("3 de 5"))
-        log(f"OK: chegou na etapa 3/5. Titulo: {driver.title}")
-        return True
-    except Exception:
-        log(
-            "AVISO: cliquei em 'Proxima' na etapa 2/5 (Assuntos), mas a pagina nao avancou pra etapa 3/5 - "
-            "pode ser lentidao do eproc ou algo na tela que a automacao nao reconhece.",
-            "ERROR",
-        )
+        if _pagina_tem_erro_duplicidade_eproc(driver):
+            log(
+                f"AVISO: o eProc recusou a Competencia '{texto_comp}' com o erro nativo de duplicidade "
+                "('a combinacao entre Localidade, Classe, Assunto e Competencia nao pode resultar em mais "
+                f"do que uma ocorrencia') - voltando pra etapa 2/5 pra tentar outra Competencia "
+                f"(tentativa {tentativa}/{max_tentativas})."
+            )
+            driver.back()
+            try:
+                WebDriverWait(driver, 15).until(EC.title_contains("2 de 5"))
+            except Exception:
+                log("AVISO: voltar da tela de erro nao recarregou a etapa 2/5 a tempo - abortando.", "ERROR")
+                return False
+            continue
+
+        log("AVISO: 'Proxima' na etapa 2/5 nao avancou e a tela nao e o erro de duplicidade conhecido.", "ERROR")
         return False
+
+    log(
+        f"AVISO: nenhuma das {max_tentativas} Competencia(s) civel(is) testada(s) evitou o erro de duplicidade "
+        "do eProc (Localidade/Classe/Assunto/Competencia). Revisar manualmente.",
+        "ERROR",
+    )
+    return False
 
 
 # ---------------------------------------------------------------------
@@ -1514,6 +1754,28 @@ def _preencher_cadastro_pessoa_fisica(driver, dados_pessoa, log_prefixo):
     campo do eproc ainda estiver vazio (nunca sobrescreve o que a
     integracao automatica ja preencheu sozinha).
     """
+    if dados_pessoa.get("nome"):
+        try:
+            try:
+                campo_nome = driver.find_element(By.ID, "txtNome")
+            except Exception:
+                # Fallback: alguns eProcs (visto ao vivo 2026-08-07,
+                # eproc-TJMG, cliente Lilian Vilas Boas Vieira - CPF novo,
+                # integracao automatica NAO preencheu o Nome) usam outro id
+                # pro campo Nome - localiza pelo <label>Nome:</label> em vez
+                # de assumir um id fixo.
+                campo_nome = driver.find_element(
+                    By.XPATH,
+                    "//label[normalize-space(text())='Nome:']/following::input[1]",
+                )
+            if not (campo_nome.get_attribute("value") or "").strip():
+                campo_nome.clear()
+                campo_nome.send_keys(dados_pessoa["nome"])
+                log(f"{log_prefixo}: Nome preenchido a partir da minuta (integracao automatica nao preencheu): "
+                    f"'{dados_pessoa['nome']}'.")
+        except Exception as e:
+            log(f"   AVISO: nao consegui preencher o Nome na tela de cadastro ({log_prefixo}): {_mensagem_curta(e)}")
+
     if dados_pessoa.get("profissao"):
         try:
             campo = driver.find_element(By.ID, "txtProfissao")
@@ -1667,6 +1929,46 @@ def _selecionar_uf_e_cidade_endereco(driver, uf, cidade, log, log_prefixo):
     tj_browser._selecionar_ui_select_esaj - pra evitar risco de bater
     'SÃO PAULO' com 'SÃO PAULO DO POTENGI'/'DE OLIVENÇA' etc.
     """
+    # Pedido explicito do usuario 2026-08-07: NENHUMA interacao com o site
+    # do tribunal pode desistir na primeira excecao - minimo de 3
+    # tentativas, cada uma com uma estrategia diferente (nunca so repetir
+    # cegamente a mesma acao), antes de propagar falha pra quem chama.
+    # BUG REAL que motivou isso (eproc-TJSP, cliente Christian mota
+    # Garcia): um alert() nativo ("Não existe registro de pessoa com o
+    # CPF informado...") apareceu de forma ATRASADA (nao no instante
+    # esperado logo apos o Consultar, ja tratado em
+    # _consultar_e_incluir_parte, e sim durante a resolucao assincrona do
+    # CEP) bem no meio desta funcao - qualquer find_element() seguinte
+    # com o alerta aberto quebrava de formas imprevisiveis (chegou a
+    # propagar como AttributeError "'NoneType' object has no attribute
+    # 'get_attribute'" em vez de UnexpectedAlertPresentException direto).
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            if tentativa == 2:
+                # Estrategia 2: fecha qualquer alerta pendente antes de
+                # tentar de novo - cobre o caso confirmado ao vivo.
+                try:
+                    texto_alerta = driver.switch_to.alert.text
+                    driver.switch_to.alert.accept()
+                    log(f"   AVISO: alerta JS pendente fechado antes da tentativa 2 de UF/Cidade ({log_prefixo}): '{texto_alerta}'.")
+                except Exception:
+                    pass
+            elif tentativa == 3:
+                # Estrategia 3: da uma folga maior (2s) pra qualquer AJAX
+                # em andamento (buscarCEP/cascata UF->Cidade) terminar de
+                # verdade antes de reler os campos do zero.
+                time.sleep(2)
+            return _selecionar_uf_e_cidade_endereco_impl(driver, uf, cidade, log, log_prefixo)
+        except Exception as e:
+            ultimo_erro = e
+            log(f"   AVISO: tentativa {tentativa}/3 de selecionar UF/Cidade falhou ({log_prefixo}): {_mensagem_curta(e)}")
+
+    log(f"   AVISO: UF/Cidade nao resolvidas apos 3 tentativas ({log_prefixo}): {_mensagem_curta(ultimo_erro)}")
+    return False
+
+
+def _selecionar_uf_e_cidade_endereco_impl(driver, uf, cidade, log, log_prefixo):
     sel_uf_el = driver.find_element(By.ID, "selUf")
     if _valor_select_vazio(sel_uf_el.get_attribute("value")):
         if not uf:
@@ -1829,26 +2131,55 @@ def _incluir_endereco_pessoa(driver, dados_pessoa, log_prefixo):
                 cep_usado = cep_000
                 resultado_cep = _consultar_cep_eproc(cep_usado)
 
+        # Trunca pra 50 caracteres (limite REAL confirmado ao vivo em
+        # 2026-08-07, eproc-TJSP, cliente Christian mota Garcia): o
+        # campo Logradouro tem validacao JS propria do eproc que abre um
+        # alert() nativo "Tamanho do campo excedido" INTERROMPENDO o
+        # send_keys no meio da digitacao (mid-typing) quando o texto
+        # extraido da minuta passa do limite - o alerta fica aberto
+        # bloqueando qualquer comando Selenium seguinte, derrubando o
+        # cadastro inteiro. O limite REAL observado ao vivo variou entre
+        # clientes/campos (50 caracteres pro cliente Christian mota
+        # Garcia, 25 pra Viviane Souza Vilas Boas - mesmo tribunal
+        # TJSP) - usa o menor dos dois (25) como corte de seguranca
+        # universal pra logradouro/numero/bairro, nunca estoura o limite
+        # real de nenhum dos dois casos observados.
+        LIMITE_CAMPO_ENDERECO = 25
+
         campo_log = driver.find_element(By.ID, "txtEndLog")
         if not (campo_log.get_attribute("value") or "").strip():
             if dados_pessoa.get("logradouro"):
+                logradouro = dados_pessoa["logradouro"]
+                if len(logradouro) > LIMITE_CAMPO_ENDERECO:
+                    log(f"   AVISO: logradouro '{logradouro}' tem {len(logradouro)} caracteres - truncando pra "
+                        f"{LIMITE_CAMPO_ENDERECO} (limite do campo do eproc).")
+                    logradouro = logradouro[:LIMITE_CAMPO_ENDERECO]
                 campo_log.clear()
-                campo_log.send_keys(dados_pessoa["logradouro"])
+                campo_log.send_keys(logradouro)
                 log(f"{log_prefixo}: Logradouro preenchido a partir da minuta (buscarCEP não resolveu o CEP "
-                    f"'{cep_usado}'): '{dados_pessoa['logradouro']}'.")
+                    f"'{cep_usado}'): '{logradouro}'.")
             else:
                 log(f"   AVISO: Logradouro vazio (buscarCEP nao resolveu) e a minuta nao trouxe logradouro pra "
                     f"preencher manualmente ({log_prefixo}) - Incluir vai travar.")
 
-        if dados_pessoa.get("numero_endereco"):
-            campo_num = driver.find_element(By.ID, "txtEndNum")
-            if not (campo_num.get_attribute("value") or "").strip():
-                campo_num.send_keys(dados_pessoa["numero_endereco"])
+        campo_num = driver.find_element(By.ID, "txtEndNum")
+        if not (campo_num.get_attribute("value") or "").strip():
+            # O eproc exige o campo Numero preenchido pra aceitar o
+            # 'Incluir' (senao dispara um alert() nativo "Informe o
+            # numero do endereco" que trava a pagina - visto ao vivo
+            # 2026-08-07, eproc-TJMG, cliente Lilian Vilas Boas Vieira,
+            # endereco rural sem numero). O campo tem validacao JS que
+            # SO aceita digitos ("Campo Numero permite apenas numeros" -
+            # visto ao vivo na mesma sessao, 'S/N' foi rejeitado), entao
+            # quando a minuta nao trouxe numero usa '0' (convencao do
+            # proprio eproc pra enderecos sem numeracao).
+            numero = str(dados_pessoa.get("numero_endereco") or "0")
+            campo_num.send_keys(numero[:LIMITE_CAMPO_ENDERECO])
 
         if dados_pessoa.get("bairro"):
             campo_bairro = driver.find_element(By.ID, "txtBairro")
             if not (campo_bairro.get_attribute("value") or "").strip():
-                campo_bairro.send_keys(dados_pessoa["bairro"])
+                campo_bairro.send_keys(dados_pessoa["bairro"][:LIMITE_CAMPO_ENDERECO])
 
         _selecionar_uf_e_cidade_endereco(driver, dados_pessoa.get("uf"), dados_pessoa.get("cidade"), log, log_prefixo)
 
@@ -2170,6 +2501,7 @@ def preencher_etapa3_autor(driver, dados):
     log("ETAPA 3/5 - Partes (autores)")
 
     dados_pessoa_autor = {
+        "nome": dados.get("nome_autor"),
         "profissao": dados.get("profissao_autor"),
         "rg_numero": dados.get("rg_numero_autor"),
         "rg_orgao": dados.get("rg_orgao_autor"),
@@ -3023,20 +3355,29 @@ def _extrair_texto_confirmacao(driver, timeout=60):
     agora usa 'Processo:' (presente em ambos os casos, sem depender de
     acertar o caracter certo do 'Nº').
     """
+    # BUG REAL confirmado ao vivo em 2026-08-07 (eproc-TJMG, cliente Lilian
+    # Vilas Boas Vieira): a versao anterior exigia tambem um marcador de
+    # TEXTO ("Processo distribuído"/"Processo:"/etc) alem do numero, e a
+    # redacao exata da tela de confirmacao varia por tribunal - nenhum dos
+    # marcadores bateu, mesmo com o protocolo ja tendo acontecido de
+    # verdade (URL ja tinha avancado pra 'acao=processo_finalizado', ja
+    # logado como 'PROTOCOLO CONCLUIDO' por clicar_finalizar/
+    # confirmar_envio_peticao_esaj ANTES desta funcao ser chamada). A
+    # espera aqui estourava os 60s inteiros e desistia da notificacao de
+    # WhatsApp em SILENCIO (sem excecao, sem nada em erros_detalhados.log)
+    # - regra explicita do usuario (2026-08-07): o Zap final NUNCA pode
+    # deixar de ser mandado, pra QUALQUER TJ (eproc/e-SAJ/PJe/Projudi).
+    #
+    # Por isso agora so exige o NUMERO do processo (regex CNJ) - essa
+    # funcao so e chamada DEPOIS que quem chama (clicar_finalizar,
+    # confirmar_envio_peticao_esaj etc.) ja confirmou por conta propria
+    # que o protocolo realmente aconteceu; exigir tambem um texto/URL
+    # especifico de UM tribunal so tornava a deteccao fragil pros outros
+    # tribunais que reaproveitam esta mesma funcao (ex.: e-SAJ via
+    # orquestrador_eproc._registrar_conclusao_esaj).
     def _achou(d):
         texto = d.find_element(By.TAG_NAME, "body").text
-        texto_norm = verificar_minuta._sem_acento(texto).upper()
-        tem_numero = bool(RE_NUMERO_PROCESSO.search(texto))
-        tem_confirmacao = any(
-            marcador in texto_norm
-            for marcador in (
-                "PROCESSO DISTRIBUIDO",
-                "PETICAO PROTOCOLADA",
-                "PROTOCOLADO COM SUCESSO",
-                "PROTOCOLO REALIZADO",
-            )
-        )
-        return tem_numero and tem_confirmacao
+        return bool(RE_NUMERO_PROCESSO.search(texto))
 
     WebDriverWait(driver, timeout).until(_achou)
     return driver.find_element(By.TAG_NAME, "body").text
@@ -3105,15 +3446,42 @@ def notificar_protocolo_via_whatsapp(driver, dados):
     """
     log("=" * 70)
     log("Aguardando a tela de confirmacao do protocolo ('Processo distribuído.' / 'Nº Processo:')...")
+
+    nome_cliente_fallback = _nome_cliente_da_pasta(dados["pasta_cliente"])
+
+    def _alertar_falha_critica_notificacao(motivo):
+        # Regra explicita do usuario (2026-08-07, depois do Zap da Lilian
+        # Vilas Boas Vieira nao ter saido em silencio): se nem o numero do
+        # processo puder ser extraido da tela, o WhatsApp de verdade nem
+        # sera tentado - sem isso, a UNICA pista ficava perdida no meio do
+        # log ate o resumo final da fila. Dispara um alerta de Telegram
+        # IMEDIATO (ignorar_toggle=True) com o que se sabe (protocolo ja
+        # aconteceu, cliente, URL atual) pra um humano ser avisado na hora,
+        # nao so no fim da fila inteira.
+        mensagem_alerta = (
+            "ALERTA CRITICO: protocolo pode ter sido concluido, mas a notificacao "
+            f"automatica FALHOU ao identificar a tela de confirmacao.\n"
+            f"Cliente: {nome_cliente_fallback}\n"
+            f"Motivo: {motivo}\n"
+            f"URL atual: {driver.current_url}\n"
+            "Confira manualmente e avise o cliente/proximo robo pelo WhatsApp."
+        )
+        log(mensagem_alerta, "ERROR")
+        telegram_alertas.enviar_alerta(mensagem_alerta, log=log, ignorar_toggle=True)
+
     try:
         texto_pagina = _extrair_texto_confirmacao(driver)
     except Exception as e:
-        log(f"AVISO: a tela de confirmacao do protocolo nao apareceu a tempo - notificacao de WhatsApp NAO enviada: {_mensagem_curta(e)}")
+        motivo = f"tela de confirmacao do protocolo nao apareceu a tempo ({_mensagem_curta(e)})"
+        log(f"AVISO: {motivo} - notificacao de WhatsApp NAO enviada.")
+        _alertar_falha_critica_notificacao(motivo)
         return None
 
     numero_processo, juizo = _extrair_numero_processo_e_juizo(texto_pagina)
     if not numero_processo:
-        log("AVISO: nao consegui extrair o numero do processo da tela de confirmacao - notificacao de WhatsApp NAO enviada.")
+        motivo = "nao consegui extrair o numero do processo da tela de confirmacao"
+        log(f"AVISO: {motivo} - notificacao de WhatsApp NAO enviada.")
+        _alertar_falha_critica_notificacao(motivo)
         return None
     if not juizo:
         log("AVISO: nao consegui extrair o Juizo da tela de confirmacao - a mensagem vai seguir sem essa linha.")

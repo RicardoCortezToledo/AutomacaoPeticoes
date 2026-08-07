@@ -148,6 +148,63 @@ def _fechar_alerta_se_houver(driver, log):
         return None
 
 
+def _concluir_projudi_com_sucesso(driver, dados, entrada, nome_cliente, log, ao_concluir_cliente):
+    """
+    Roda depois de 'continuar_ate_protocolo' ter sucesso (WhatsApp ja
+    disparado dentro dela) - cria PROTOCOLADO.txt (impede main.py de
+    requeueizar este cliente numa proxima execucao agendada), pinta a
+    linha de verde na Treeview e fecha a aba do cliente.
+
+    Extraido pra funcao compartilhada em 2026-08-07: antes so existia no
+    caminho de PRIMEIRA tentativa (loop principal de abrir_outros_tribunais)
+    - quando a primeira tentativa falhava e o usuario clicava 'Tentar
+    Novamente'/'Voltar para o Robo' na MessageBox, _tentar_retomar_tela_atual
+    ATE PROTOCOLAVA de verdade, mas nada disso (PROTOCOLADO.txt, verde,
+    fechar aba) acontecia - o dialogo so voltava a perguntar de novo
+    "Revise/protocole o cliente atual", mesmo ja estando 100% concluido.
+    """
+    caminho_protocolado = os.path.join(
+        dados["pasta_cliente"], eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO
+    )
+    with open(caminho_protocolado, "w", encoding="utf-8") as f:
+        f.write(
+            f"Processado em {time.strftime('%Y-%m-%d %H:%M:%S')} - "
+            f"TJ{entrada.get('uf') or dados.get('uf') or '?'} - protocolado (projudi)\n"
+        )
+    log(f"  OK: '{eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO}' criado para '{nome_cliente}'.")
+    if ao_concluir_cliente:
+        ao_concluir_cliente(nome_cliente)
+    log(f"  OK: '{nome_cliente}' protocolado (Projudi), WhatsApp e PROTOCOLADO.txt confirmados - "
+        "fechando aba e avançando automaticamente (sem perguntar).")
+    _fechar_aba_atual_com_seguranca(driver, log)
+
+
+def _fechar_aba_atual_com_seguranca(driver, log):
+    """
+    Fecha a aba do cliente que acabou de ser concluido (sucesso ou
+    desistencia explicita via 'Proximo Cliente') e troca o foco pra outra
+    aba existente - pedido explicito do usuario 2026-08-07: sem isso, cada
+    cliente processado deixava uma aba aberta, acumulando dezenas de abas
+    numa fila longa.
+
+    SEGURANCA: fechar a UNICA aba restante mataria a sessao inteira do
+    driver (comandos seguintes falhariam com 'no such window'). Se nao
+    sobrar nenhuma aba depois do close(), abre uma em branco pra manter a
+    sessao viva antes do proximo cliente abrir a dele.
+    """
+    handle_atual = driver.current_window_handle
+    try:
+        driver.close()
+    except Exception as e:
+        log(f"   AVISO: nao consegui fechar a aba do cliente concluido: {eproc_peticionar._mensagem_curta(e)}", "WARNING")
+        return
+    restantes = [h for h in driver.window_handles if h != handle_atual]
+    if restantes:
+        driver.switch_to.window(restantes[-1])
+    else:
+        driver.switch_to.new_window("tab")
+
+
 def _find_elements_seguro(driver, log, xpath):
     """
     Wrapper de driver.find_elements(By.XPATH, xpath) que fecha sozinho
@@ -174,6 +231,7 @@ def clicar_certificado_digital(driver, log, timeout=15):
     """
     fim = time.time() + timeout
     while time.time() < fim:
+        controle_execucao.verificar_pausa()
         elementos = [e for e in _find_elements_seguro(driver, log, XPATH_CERTIFICADO_DIGITAL) if e.is_displayed()]
         if elementos:
             try:
@@ -208,6 +266,7 @@ def aguardar_login_advogado_com_countdown(driver, log, intervalo=4):
     proximo_aviso = 0.0
 
     while True:
+        controle_execucao.verificar_pausa()
         decorrido = time.time() - inicio
 
         if _find_elements_seguro(driver, log, XPATH_PETICAO_INICIAL):
@@ -241,6 +300,7 @@ def aguardar_login_advogado_pje(driver, log, intervalo=4):
     proximo_aviso = 0.0
 
     while True:
+        controle_execucao.verificar_pausa()
         decorrido = time.time() - inicio
 
         try:
@@ -361,14 +421,14 @@ def _resolver_fallback_manualmente(driver, entrada, log, perguntar_fallback):
 
         if decisao == "retry":
             log("'Tentar Novamente' clicado no fallback - relendo a mesma tela; nenhum cliente novo sera aberto.")
-            recuperou, detalhe = _tentar_retomar_tela_atual(driver, entrada, log)
+            recuperou, detalhe, _concluido = _tentar_retomar_tela_atual(driver, entrada, log)
             log(f"Retomada do fallback atual: {detalhe}", None if recuperou else "ERROR")
             continue
 
         if decisao == "manual":
             log("Aguardando ajuste manual no fallback e clique em 'Voltar para o Robô'...", "ERROR")
             eproc_peticionar.aguardar_retomada_manual(log)
-            recuperou, detalhe = _tentar_retomar_tela_atual(driver, entrada, log)
+            recuperou, detalhe, _concluido = _tentar_retomar_tela_atual(driver, entrada, log)
             log(f"Voltar para o Robo no fallback: {detalhe}", None if recuperou else "ERROR")
             continue
 
@@ -407,6 +467,11 @@ def processar_um_cliente_eproc(driver, entrada, log, perguntar_fallback):
     """
     dados = entrada["dados"]
     nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
+    # Usado por preencher_etapa3_autor (via dados_pessoa_autor['nome']) pra
+    # preencher o campo Nome na tela de Cadastro de Pessoa Fisica quando a
+    # integracao automatica do eproc por CPF nao preenche sozinha (CPF
+    # novo - visto ao vivo 2026-08-07, cliente Lilian Vilas Boas Vieira).
+    dados.setdefault("nome_autor", nome_cliente)
 
     etapa_retomada = None  # None = comeca do zero (clicar_peticao_inicial + etapa1)
     falhas_automaticas = 0
@@ -877,6 +942,20 @@ def _continuar_pje_da_etapa_atual(driver, entrada, log, tutela_liminar):
             continue
 
         if etapa == "documentos":
+            # BUG REAL confirmado ao vivo 2026-08-07 (cliente Ramilton
+            # Martins Baiao, PJe-TJBA): se a assinatura ja deu certo
+            # (mensagem 'Documento(s) assinado(s) com sucesso' na tela) e a
+            # retomada cai aqui de novo (ex.: usuario clicou 'Tentar
+            # Novamente' enquanto ainda digitava o PIN), NUNCA reclassifica
+            # nem reenvia os anexos - so avanca pro protocolo. Reclassificar
+            # de novo reCARREGA a aba e perde as marcacoes de Sigiloso (ver
+            # ARMADILHA em pje_peticionar.assinar_documentos).
+            if pje_peticionar.documentos_ja_assinados(driver):
+                log("  OK: documentos ja aparecem assinados ('Documento(s) assinado(s) com sucesso') - "
+                    "nao vou reclassificar nem reenviar nada, so avancar pro protocolo.")
+                pje_peticionar._clicar_aba_processo(driver, "PROTOCOLAR INICIAL", log=log)
+                continue
+
             if _nome_arquivo_aparece_na_tela_pje(driver, caminho_minuta):
                 log("  OK: Peticao Inicial ja aparece na tela; nao vou envia-la novamente.")
             else:
@@ -899,10 +978,40 @@ def _continuar_pje_da_etapa_atual(driver, entrada, log, tutela_liminar):
                     driver, [os.path.basename(c) for c in caminhos_anexos], log=log
                 )
             pje_peticionar.assinar_documentos(driver, log=log)
-            return True, "documentos classificados, todos sigilosos e botao ASSINAR DOCUMENTO(S) clicado"
+
+            # Pedido explicito do usuario (2026-08-07): NAO mostrar mais a
+            # MessageBox de decisao logo apos clicar em Assinar (isso
+            # aparecia junto com a janela nativa de PIN do PJe Office e
+            # parecia uma pane do sistema). Em vez disso, espera aqui mesmo
+            # (sem bloquear com dialogo) o usuario digitar o PIN e a
+            # confirmacao de assinatura aparecer, e ja segue sozinho pro
+            # protocolo. So retorna cedo (o que ainda aciona a MessageBox,
+            # como rede de seguranca) se a confirmacao realmente nao
+            # aparecer dentro do timeout.
+            if pje_peticionar.aguardar_documentos_assinados(driver, log=log, timeout=180):
+                pje_peticionar._clicar_aba_processo(driver, "PROTOCOLAR INICIAL", log=log)
+                continue
+            return (
+                True,
+                "documentos classificados, todos sigilosos e botao ASSINAR DOCUMENTO(S) clicado, mas a "
+                "confirmacao de assinatura nao apareceu em 180s (PIN ainda pendente?)",
+                None,
+            )
 
         if etapa == "protocolar":
-            return True, "tela Protocolar Inicial ja aberta; etapas anteriores preservadas"
+            # Pedido explicito do usuario (2026-08-07): depois que a tela
+            # mostrar 'Documento(s) assinado(s) com sucesso', pode ir direto
+            # pra PROTOCOLAR INICIAL, resolver o conflito de competencia
+            # (sempre 'Cível') e clicar em PROTOCOLAR sozinho, sem
+            # MessageBox nenhuma. protocolar_e_confirmar e IDEMPOTENTE (se a
+            # tela ja mostrar a confirmacao de um protocolo anterior, so
+            # extrai sem clicar de novo).
+            dados_protocolo = pje_peticionar.protocolar_e_confirmar(driver, log=log)
+            return (
+                True,
+                f"protocolo confirmado: {dados_protocolo['numero_processo']} ({dados_protocolo['orgao']})",
+                dados_protocolo,
+            )
 
         if etapa in {"quadro_avisos", "painel", "fora_wizard"}:
             pje_peticionar.abrir_novo_processo(
@@ -917,7 +1026,7 @@ def _continuar_pje_da_etapa_atual(driver, entrada, log, tutela_liminar):
     raise RuntimeError("PAROU: o PJe mudou de tela repetidamente sem chegar a Documentos")
 
 
-def _processar_cliente_pje(driver, entrada, log):
+def _processar_cliente_pje(driver, entrada, log, ao_concluir_cliente=None):
     """
     Fluxo automatizado do PJe - totalmente validado ao vivo (2026-08-02)
     pro PJe-TJBA (Dados Iniciais/Assuntos/Partes/Caracteristicas/
@@ -936,9 +1045,15 @@ def _processar_cliente_pje(driver, entrada, log):
 
     Depois de preencher Documentos, confirma tipos + sigilo e clica em
     'ASSINAR DOCUMENTO(S)' automaticamente. O usuario ainda informa o PIN
-    na janela nativa do PJe Office. Continua parando antes de Protocolar,
-    pois essa tela pode exigir resolver conflito de competencia, decisao
-    humana (ver pje_peticionar.resolver_conflito_competencia).
+    na janela nativa do PJe Office (unica etapa manual restante). A partir
+    dai (pedido explicito do usuario, 2026-08-07) segue SOZINHA: espera a
+    confirmacao de assinatura, vai pra PROTOCOLAR INICIAL, resolve o
+    conflito de competencia (sempre 'Cível') e clica em PROTOCOLAR (ver
+    pje_peticionar.protocolar_e_confirmar) - acao irreversivel, mas agora
+    autorizada de ponta a ponta, igual eproc/e-SAJ. Em caso de sucesso,
+    manda o WhatsApp de "Processo distribuído" (ver
+    pje_peticionar.notificar_protocolo_via_whatsapp) e cria
+    PROTOCOLADO.txt, igual aos outros fluxos.
 
     'tutela_liminar' e inferida pelo marcador '[REG]' no nome da pasta do
     cliente (ver memoria 'reg_acordo_checkbox_rule' - bet regulamentada
@@ -946,13 +1061,15 @@ def _processar_cliente_pje(driver, entrada, log):
     uma extracao literal da minuta, entao o log avisa claramente pra
     conferir antes de protocolar.
 
-    Retorna (sucesso: bool, detalhe_erro: str|None) - NUNCA decide sozinha
-    se deve avancar pro proximo cliente: quem chama (abrir_outros_tribunais)
-    SEMPRE bloqueia com _confirmar_avanco_pje depois desta chamada, sucesso
-    ou falha, pra nunca abrir a aba do proximo cliente do PJe sem decisao
-    explicita do usuario (pedido explicito 2026-08-02, depois de UFs sem
-    validacao previa falharem em sequencia e o app abrir varias abas/pedir
-    PIN de certificado de varios tribunais sem pausar entre clientes).
+    Retorna (sucesso: bool, detalhe: str|None, concluido: bool).
+    'concluido' e True SO quando o processo foi protocolado de verdade
+    E o WhatsApp/PROTOCOLADO.txt ja foram tratados nesta chamada - quem
+    chama (abrir_outros_tribunais) pula a MessageBox de decisao nesse
+    caso (mesmo padrao ja usado pelo e-SAJ/Projudi). Em qualquer outro
+    caso (falha, ou documentos preparados mas ainda esperando o PIN alem
+    do timeout), 'concluido' e False e quem chama SEMPRE bloqueia com
+    _confirmar_avanco_pje antes de abrir a aba do proximo cliente (regra
+    de ouro original, 2026-08-02).
     """
     dados = entrada["dados"]
     nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
@@ -963,15 +1080,15 @@ def _processar_cliente_pje(driver, entrada, log):
         "CONFERIR contra o texto da minuta antes de assinar/protocolar.")
 
     try:
-        sucesso, detalhe = _continuar_pje_da_etapa_atual(
+        sucesso, detalhe, dados_protocolo = _continuar_pje_da_etapa_atual(
             driver, entrada, log, tutela_liminar=tutela_liminar
         )
 
-        log(
-            f"  OK: documentos do PJe preparados para '{nome_cliente}' e botao de assinatura acionado - "
-            "o usuario deve informar o PIN no PJe Office e protocolar manualmente."
-        )
-        return sucesso, detalhe
+        if not dados_protocolo:
+            log(f"  OK: '{nome_cliente}' - {detalhe}.")
+            return sucesso, detalhe, False
+
+        return _concluir_pje_com_sucesso(driver, dados, nome_cliente, dados_protocolo, log, ao_concluir_cliente)
     except Exception as e:
         detalhe = eproc_peticionar._mensagem_curta(e)
         log(
@@ -979,7 +1096,54 @@ def _processar_cliente_pje(driver, entrada, log):
             f"{detalhe} - pagina deixada aberta para conclusao manual.",
             "ERROR",
         )
-        return False, detalhe
+        return False, detalhe, False
+
+
+def _concluir_pje_com_sucesso(driver, dados, nome_cliente, dados_protocolo, log, ao_concluir_cliente=None):
+    """
+    Manda o WhatsApp de "Processo distribuído" e cria PROTOCOLADO.txt
+    depois que pje_peticionar.protocolar_e_confirmar ja confirmou o
+    protocolo de verdade - mesmo papel de _registrar_conclusao_esaj pro
+    e-SAJ. O protocolo em si JA ACONTECEU quando esta funcao e chamada,
+    entao mesmo se a notificacao falhar, retorna sucesso=True (o processo
+    foi protocolado) mas concluido=False, pra ainda assim bloquear com a
+    MessageBox (regra: falha de notificacao nunca finge que o cliente
+    esta 100% tratado, mas tambem nunca esconde que o protocolo real
+    aconteceu).
+    """
+    numero_processo = dados_protocolo["numero_processo"]
+    orgao = dados_protocolo["orgao"]
+
+    whatsapp_ok = pje_peticionar.notificar_protocolo_via_whatsapp(
+        driver, dados, numero_processo, orgao, log=log
+    )
+
+    caminho_protocolado = os.path.join(dados["pasta_cliente"], eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO)
+    with open(caminho_protocolado, "w", encoding="utf-8") as f:
+        f.write(
+            f"Processado em {time.strftime('%Y-%m-%d %H:%M:%S')} - TJ{dados['uf']} - protocolado (PJe)\n"
+            f"Processo: {numero_processo}\nOrgao: {orgao}\n"
+        )
+    log(f"  OK: '{eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO}' criado para '{nome_cliente}'.")
+
+    if not whatsapp_ok:
+        log(
+            f"  ERRO: processo de '{nome_cliente}' foi protocolado (PJe, numero {numero_processo}) e "
+            "PROTOCOLADO.txt foi criado, mas o WhatsApp nao confirmou envio; a linha NAO sera pintada de "
+            "verde automaticamente.",
+            "ERROR",
+        )
+        return True, f"protocolado ({numero_processo}), mas notificacao de WhatsApp nao confirmada", False
+
+    if not os.path.exists(caminho_protocolado):
+        log("  ERRO: PROTOCOLADO.txt nao foi confirmado no disco; linha NAO sera pintada de verde.", "ERROR")
+        return True, f"protocolado ({numero_processo}), mas PROTOCOLADO.txt nao confirmado no disco", False
+
+    detalhe = f"protocolo confirmado ({numero_processo}, {orgao}), WhatsApp enviado e PROTOCOLADO.txt criado"
+    log(f"  OK: '{nome_cliente}' protocolado (PJe), WhatsApp e PROTOCOLADO.txt confirmados.")
+    if ao_concluir_cliente:
+        ao_concluir_cliente(nome_cliente)
+    return True, detalhe, True
 
 
 def _bloquear_ate_decisao(
@@ -1003,7 +1167,13 @@ def _bloquear_ate_decisao(
     o processamento dos demais tribunais, nao so este cliente).
     """
     def _reler_e_atualizar_pergunta(origem):
-        """Unica porta de retomada para Retry e Voltar para o Robo."""
+        """
+        Unica porta de retomada para Retry e Voltar para o Robo. Retorna
+        (pergunta_atualizada, concluido) - 'concluido' (novo em 2026-08-07)
+        e True quando a retomada ja protocolou de verdade (ver
+        _tentar_retomar_tela_atual); quem chama deve pular a MessageBox e
+        avancar sozinho em vez de perguntar de novo.
+        """
         if not ao_retomar:
             detalhe = (
                 f"{sistema}: a tela atual foi relida, mas este fluxo nao recebeu "
@@ -1011,31 +1181,37 @@ def _bloquear_ate_decisao(
             )
             log(detalhe, "ERROR")
             return (
-                f"{detalhe}.\n\nA tela foi mantida e o cliente continua bloqueando a fila."
+                f"{detalhe}.\n\nA tela foi mantida e o cliente continua bloqueando a fila.",
+                False,
             )
         try:
-            recuperou, detalhe = ao_retomar()
+            recuperou, detalhe, concluido = ao_retomar()
             log(
                 f"{origem} do cliente atual: {detalhe}",
                 None if recuperou else "ERROR",
             )
+            if concluido:
+                return detalhe, True
             if recuperou:
                 return (
                     f"A tela atual de '{nome_cliente}' foi relida e a automacao continuou: {detalhe}.\n\n"
                     "Revise/protocole o cliente atual. Ele continua bloqueando a fila; somente "
-                    "'Proximo Cliente' autoriza abrir o seguinte."
+                    "'Proximo Cliente' autoriza abrir o seguinte.",
+                    False,
                 )
             return (
                 f"A tela atual de '{nome_cliente}' foi relida, mas ainda nao foi possivel concluir: "
                 f"{detalhe}.\n\nNenhum cliente novo foi aberto. Voce pode tentar novamente, "
-                "resolver manualmente, avancar explicitamente ou sair."
+                "resolver manualmente, avancar explicitamente ou sair.",
+                False,
             )
         except Exception as e:
             detalhe = eproc_peticionar._mensagem_curta(e)
             log(f"{origem} permaneceu no cliente atual: {detalhe}", "ERROR")
             return (
                 f"A tela atual de '{nome_cliente}' foi relida, mas a continuacao encontrou outro erro: "
-                f"{detalhe}.\n\nA tela foi mantida e nenhum cliente novo foi aberto."
+                f"{detalhe}.\n\nA tela foi mantida e nenhum cliente novo foi aberto.",
+                False,
             )
 
     while True:
@@ -1055,7 +1231,10 @@ def _bloquear_ate_decisao(
             return True
         if decisao == "retry":
             log(f"'Tentar Novamente' clicado para '{nome_cliente}' - relendo a tela atual.")
-            pergunta = _reler_e_atualizar_pergunta("Retentativa")
+            pergunta, concluido = _reler_e_atualizar_pergunta("Retentativa")
+            if concluido:
+                log(f"OK: '{nome_cliente}' concluido durante a retentativa - avancando sozinho, sem MessageBox.")
+                return True
             continue
         if decisao == "manual":
             log(
@@ -1064,7 +1243,10 @@ def _bloquear_ate_decisao(
                 "ERROR",
             )
             eproc_peticionar.aguardar_retomada_manual(log)
-            pergunta = _reler_e_atualizar_pergunta("Voltar para o Robo")
+            pergunta, concluido = _reler_e_atualizar_pergunta("Voltar para o Robo")
+            if concluido:
+                log(f"OK: '{nome_cliente}' concluido apos 'Voltar para o Robô' - avancando sozinho, sem MessageBox.")
+                return True
             continue
         # qualquer outra resposta inesperada - pergunta de novo
 
@@ -1098,12 +1280,17 @@ def _resolver_sistema_nao_treinado(driver, entrada, log, perguntar_fallback, ao_
         log,
         perguntar_fallback,
         ao_concluir_cliente,
-        ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log),
+        ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log, ao_concluir_cliente),
     )
 
 
-def _tentar_retomar_pje_atual(driver, entrada, log):
-    """Rele a tela atual e retoma o MESMO processo a partir daquela etapa."""
+def _tentar_retomar_pje_atual(driver, entrada, log, ao_concluir_cliente=None):
+    """Rele a tela atual e retoma o MESMO processo a partir daquela etapa.
+
+    Retorna (sucesso, detalhe, concluido) - 'concluido' vem direto de
+    _processar_cliente_pje (True so quando o protocolo real + WhatsApp +
+    PROTOCOLADO.txt ja foram confirmados nesta retomada).
+    """
     etapa = pje_peticionar.detectar_etapa_processo(driver)
     log(f"  RETOMADA PJe: etapa observada antes de qualquer acao: {etapa} ({driver.current_url})")
 
@@ -1115,18 +1302,28 @@ def _tentar_retomar_pje_atual(driver, entrada, log):
         return False, (
             f"tela atual classificada como '{etapa}'; nenhuma acao foi feita e "
             "o cliente continua bloqueando a fila"
-        )
+        ), False
 
-    sucesso, detalhe = _processar_cliente_pje(driver, entrada, log)
-    return sucesso, detalhe or f"fluxo PJe retomado a partir de '{etapa}'"
+    sucesso, detalhe, concluido = _processar_cliente_pje(driver, entrada, log, ao_concluir_cliente)
+    return sucesso, detalhe or f"fluxo PJe retomado a partir de '{etapa}'", concluido
 
 
-def _tentar_retomar_tela_atual(driver, entrada, log):
+def _tentar_retomar_tela_atual(driver, entrada, log, ao_concluir_cliente=None):
     """Despacha a retomada SEMPRE pelo conteudo/URL que existem agora.
 
     Esta e a regra comum a qualquer tribunal. O sistema salvo na fila e
     apenas informativo; a decisao principal vem da tela atual, pois o usuario
     pode ter navegado manualmente para outra etapa ou para um fallback.
+
+    Retorna (sucesso, detalhe, concluido) - 'concluido' (novo em 2026-08-07)
+    e True quando o Projudi OU o PJe protocolaram de verdade nesta retomada
+    (mesmo criterio do caminho de primeira tentativa): permite que
+    _bloquear_ate_decisao pule a MessageBox de confirmacao e avance sozinho
+    pro proximo cliente, em vez de perguntar "Revise/protocole" pra um
+    cliente que ja esta 100% concluido. e-SAJ/eproc continuam sempre com
+    concluido=False aqui - a retomada deles usa maquinas de estado
+    proprias que ja tratam sucesso por outro caminho (nao passam por este
+    despachante universal).
     """
     url = driver.current_url or ""
     url_lower = url.lower()
@@ -1138,7 +1335,8 @@ def _tentar_retomar_tela_atual(driver, entrada, log):
     )
 
     if "/petpg/peticoes/inicial/" in url_lower or "e-saj" in titulo.lower():
-        return _tentar_retomar_esaj_atual(driver, entrada, log)
+        sucesso, detalhe = _tentar_retomar_esaj_atual(driver, entrada, log)
+        return sucesso, detalhe, False
 
     if "/pje/" in url_lower:
         etapa = pje_peticionar.detectar_etapa_processo(driver)
@@ -1146,92 +1344,77 @@ def _tentar_retomar_tela_atual(driver, entrada, log):
             return False, (
                 f"PJe relido na tela '{titulo}', fora do wizard de Cadastro; "
                 "nenhuma etapa anterior foi repetida"
-            )
-        return _tentar_retomar_pje_atual(driver, entrada, log)
+            ), False
+        sucesso, detalhe, concluido = _tentar_retomar_pje_atual(driver, entrada, log, ao_concluir_cliente)
+        return sucesso, detalhe, concluido
 
-    if "projudi" in url_lower:
+    if "projudi" in url_lower or "projudi" in sistema_fila or "pjd" in sistema_fila:
+        dados = entrada["dados"]
+        nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
         try:
             projudi_peticionar.entrar_por_certificado_e_aguardar(driver, log)
-            projudi_peticionar.preencher_ate_final_da_etapa_4(driver, entrada["dados"], log)
-            projudi_peticionar.continuar_ate_protocolo(driver, entrada["dados"], log)
-            return True, "Projudi retomado pela tela atual e protocolado ate o fim."
+            projudi_peticionar.preencher_ate_final_da_etapa_4(driver, dados, log)
+            projudi_peticionar.continuar_ate_protocolo(driver, dados, log)
+            _concluir_projudi_com_sucesso(driver, dados, entrada, nome_cliente, log, ao_concluir_cliente)
+            return True, "Projudi retomado pela tela atual e protocolado ate o fim.", True
         except Exception as exc:
             # Pedido explicito do usuario 2026-08-05: a mensagem curta
             # ("Message:.") que aparece na caixa de decisao nao tem
             # informacao suficiente pra achar a causa raiz sem reconectar ao
             # vivo via CDP toda vez. Traceback completo vai SO pro arquivo
             # dedicado (nunca pro Memo/log.txt) - ver _registrar_traceback_completo.
-            _registrar_traceback_completo(f"Retomada do Projudi para '{entrada.get('dados', {}).get('pasta_cliente', '?')}'")
+            _registrar_traceback_completo(f"Retomada do Projudi para '{dados.get('pasta_cliente', '?')}'")
             log(f"  AVISO: traceback completo desta falha gravado em '{ARQUIVO_ERROS_DETALHADOS}'.")
             return False, (
                 "Projudi releu a tela atual e permaneceu no mesmo cliente: "
                 f"{eproc_peticionar._mensagem_curta(exc)}"
-            )
+            ), False
 
     if "eproc" in url_lower:
         etapa = eproc_peticionar.detectar_etapa_atual(driver)
         return False, (
             f"eProc relido na etapa {etapa or 'nao identificada'}; o fluxo eProc usa "
             "sua propria maquina de estados e nao repetiu a etapa anterior"
-        )
+        ), False
 
-    # Somente se a URL nao identificou o portal, usa o catalogo da fila como
-    # fallback. Isso evita tratar um Projudi fallback como eProc so porque o
-    # cliente nasceu na fila do eProc.
-    if sistema_fila == "pje":
-        return False, f"PJe relido fora de uma URL reconhecida: titulo='{titulo}', url='{url}'"
-    if "projudi" in sistema_fila or "pjd" in sistema_fila:
-        try:
-            projudi_peticionar.entrar_por_certificado_e_aguardar(driver, log)
-            projudi_peticionar.preencher_ate_final_da_etapa_4(driver, entrada["dados"], log)
-            projudi_peticionar.continuar_ate_protocolo(driver, entrada["dados"], log)
-            return True, "Projudi retomado pela tela atual e protocolado ate o fim."
-        except Exception as exc:
-            # Pedido explicito do usuario 2026-08-05: a mensagem curta
-            # ("Message:.") que aparece na caixa de decisao nao tem
-            # informacao suficiente pra achar a causa raiz sem reconectar ao
-            # vivo via CDP toda vez. Traceback completo vai SO pro arquivo
-            # dedicado (nunca pro Memo/log.txt) - ver _registrar_traceback_completo.
-            _registrar_traceback_completo(f"Retomada do Projudi para '{entrada.get('dados', {}).get('pasta_cliente', '?')}'")
-            log(f"  AVISO: traceback completo desta falha gravado em '{ARQUIVO_ERROS_DETALHADOS}'.")
-            return False, (
-                "Projudi releu a tela atual e permaneceu no mesmo cliente: "
-                f"{eproc_peticionar._mensagem_curta(exc)}"
-            )
     if sistema_fila == "eproc":
         etapa = eproc_peticionar.detectar_etapa_atual(driver)
-        return False, f"eProc relido na etapa {etapa or 'nao identificada'}; nenhuma etapa anterior foi repetida"
+        return False, f"eProc relido na etapa {etapa or 'nao identificada'}; nenhuma etapa anterior foi repetida", False
 
     return False, (
         f"tela relida, mas o sistema nao foi reconhecido: titulo='{titulo}', url='{url}'. "
         "Nenhuma acao anterior foi repetida"
-    )
+    ), False
 
 
 def _confirmar_avanco_pje(driver, entrada, log, perguntar_fallback, sucesso, detalhe_erro=None, ao_concluir_cliente=None):
     """
     MESMA regra de ouro aplicada ao fluxo AUTOMATIZADO do PJe (diferente de
     _resolver_sistema_nao_treinado, que e so pro fluxo manual generico):
-    bloqueia depois de CADA cliente do PJe, sucesso ou falha, antes de
-    abrir a aba do proximo. Pedido explicito do usuario 2026-08-02: depois
-    de ampliar _processar_cliente_pje pra rodar em qualquer UF, varias UFs
-    ainda nao validadas falharam em sequencia (TJPB deu erro no clique de
-    Incluir) e o app seguiu direto pro proximo cliente (TJRN) sem pausar,
-    abrindo aba atras de aba e pedindo PIN de certificado de varios
-    tribunais um atras do outro sem intervalo - o usuario descreveu como
-    "abrindo loucamente todos os PJes... o app ficou completamente maluco".
-    Mesmo no caminho de SUCESSO isso importa: a peticao fica pronta mas
-    ainda precisa ser assinada (PJe Office) e protocolada manualmente
-    NAQUELA aba antes de qualquer aba nova ser aberta.
+    bloqueia antes de abrir a aba do proximo cliente, mas SO quando o
+    cliente atual NAO terminou 100% concluido (protocolo automatico
+    falhou, ou a confirmacao de assinatura/PIN nao apareceu dentro do
+    timeout - ver _processar_cliente_pje/concluido). Pedido explicito do
+    usuario 2026-08-02: depois de ampliar _processar_cliente_pje pra
+    rodar em qualquer UF, varias UFs ainda nao validadas falharam em
+    sequencia (TJPB deu erro no clique de Incluir) e o app seguiu direto
+    pro proximo cliente (TJRN) sem pausar, abrindo aba atras de aba e
+    pedindo PIN de certificado de varios tribunais um atras do outro sem
+    intervalo - o usuario descreveu como "abrindo loucamente todos os
+    PJes... o app ficou completamente maluco". Quando o protocolo real +
+    WhatsApp + PROTOCOLADO.txt ja foram confirmados nesta mesma chamada
+    (concluido=True), quem chama (abrir_outros_tribunais) nem invoca esta
+    funcao - avanca sozinho, igual eProc/e-SAJ.
 
     Retorna False se o usuario escolheu "sair".
     """
     nome_cliente = eproc_peticionar._nome_cliente_da_pasta(entrada["dados"]["pasta_cliente"])
     if sucesso:
         pergunta = (
-            f"Peticao do PJe preenchida para '{nome_cliente}' - falta assinar (PJe Office) e protocolar "
-            "manualmente NESSA aba antes de eu continuar.\n\n"
-            "Avisar quando terminar, pular pro proximo cliente ou sair?"
+            f"Peticao do PJe preparada para '{nome_cliente}', mas a confirmacao de assinatura/protocolo "
+            "automatico ainda nao chegou (PIN pendente ou etapa travada nessa aba).\n\n"
+            "Resolva manualmente NESSA aba (assinar/protocolar), avise quando terminar, pule pro proximo "
+            "cliente ou saia."
         )
     else:
         pergunta = (
@@ -1246,7 +1429,7 @@ def _confirmar_avanco_pje(driver, entrada, log, perguntar_fallback, sucesso, det
         log,
         perguntar_fallback,
         ao_concluir_cliente,
-        ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log),
+        ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log, ao_concluir_cliente),
     )
 
 
@@ -1254,20 +1437,23 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
     """
     Depois de terminar TODA a fila eProc, processa um cliente por vez dos
     demais sistemas (e-SAJ, PJe, PJD/Projudi etc.). Pro e-SAJ (treinado -
-    ver _processar_cliente_esaj) e pro Projudi (treinado - ver
+    ver _processar_cliente_esaj), pro Projudi (treinado - ver
     projudi_peticionar.continuar_ate_protocolo, ligado ao orquestrador em
-    2026-08-06), roda o fluxo automatico completo ate PROTOCOLAR sozinho
-    (Projudi ainda para pro PIN nativo do token na assinatura de
-    documentos - usuario precisa estar por perto nesse ponto). Pro PJe, em
-    QUALQUER UF (ver _processar_cliente_pje), roda o fluxo automatico
-    completo de login+criacao da peticao+upload/classificacao de
-    documentos, mas para antes de Assinar/Protocolar pra revisao humana.
-    Pros demais sistemas (Portal do Advogado etc., ainda nao treinados),
-    navega ate a URL de login e BLOQUEIA (ver _resolver_sistema_nao_treinado)
-    ate o usuario dizer que terminou manualmente, pular, ou sair - nunca
-    avanca sozinho. Em TODOS os casos (mesmo os automaticos), uma
-    MessageBox bloqueia o avanco pro proximo cliente ate 'Proximo Cliente'
-    explicito - nunca abre a aba seguinte sozinho.
+    2026-08-06) e pro PJe em QUALQUER UF (treinado - ver
+    _processar_cliente_pje, protocolo automatico ligado 2026-08-07), roda
+    o fluxo automatico completo ate PROTOCOLAR sozinho, manda o WhatsApp
+    de "Processo distribuído" e cria PROTOCOLADO.txt - a UNICA pausa
+    manual restante em qualquer um desses tres e o PIN nativo do
+    certificado/token na hora de assinar os documentos (usuario precisa
+    estar por perto nesse ponto especifico). Pros demais sistemas (Portal
+    do Advogado etc., ainda nao treinados), navega ate a URL de login e
+    BLOQUEIA (ver _resolver_sistema_nao_treinado) ate o usuario dizer que
+    terminou manualmente, pular, ou sair - nunca avanca sozinho. Nos
+    fluxos automaticos, uma MessageBox SO bloqueia o avanco pro proximo
+    cliente quando ele NAO terminou 100% concluido (falha real, ou ainda
+    esperando o PIN alem do timeout) - com sucesso completo (protocolo +
+    WhatsApp + PROTOCOLADO.txt confirmados), avanca sozinho pro proximo
+    cliente sem perguntar, igual eProc.
     'ao_focar_cliente(nome_cliente)', se fornecido, e chamado antes de
     processar cada cliente (ver processar_fila_eproc).
 
@@ -1297,14 +1483,16 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
 
         if entrada.get("sistema") == "e-saj":
             sucesso_esaj, detalhe_esaj = _processar_cliente_esaj(driver, entrada, log)
-            if sucesso_esaj and ao_concluir_cliente:
-                ao_concluir_cliente(nome_cliente)
+            if sucesso_esaj:
+                if ao_concluir_cliente:
+                    ao_concluir_cliente(nome_cliente)
+                log(f"  OK: '{nome_cliente}' protocolado (e-SAJ), WhatsApp e PROTOCOLADO.txt confirmados - "
+                    "fechando aba e avançando automaticamente (sem perguntar).")
+                _fechar_aba_atual_com_seguranca(driver, log)
+                continue
+
             pergunta_esaj = (
-                f"Peticao do e-SAJ protocolada para '{nome_cliente}'. WhatsApp e PROTOCOLADO.txt confirmados."
-                if sucesso_esaj else
                 f"Falha no e-SAJ para '{nome_cliente}': {detalhe_esaj}. A aba permanece aberta."
-            )
-            pergunta_esaj += (
                 "\n\nResolver manualmente mantém este cliente bloqueando a fila. "
                 "Somente 'Próximo Cliente' autoriza abrir o seguinte."
             )
@@ -1315,9 +1503,10 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
                 log,
                 perguntar_fallback,
                 ao_concluir_cliente,
-                ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log),
+                ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log, ao_concluir_cliente),
             ):
                 return True
+            _fechar_aba_atual_com_seguranca(driver, log)
             continue
 
         if entrada.get("sistema") == "pje":
@@ -1344,12 +1533,26 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
             clicar_certificado_digital(driver, log)
             aguardar_login_advogado_pje(driver, log)
 
-            sucesso, detalhe_erro = _processar_cliente_pje(driver, entrada, log)
+            sucesso, detalhe_erro, concluido = _processar_cliente_pje(driver, entrada, log, ao_concluir_cliente)
+            if concluido:
+                # Pedido explicito do usuario (2026-08-07): quando o
+                # protocolo do PJe ja foi confirmado de verdade e o
+                # WhatsApp/PROTOCOLADO.txt ja foram tratados nesta mesma
+                # chamada, avanca sozinho pro proximo cliente - mesmo
+                # padrao ja usado pelo e-SAJ (_processar_cliente_esaj)
+                # acima. So bloqueia com a MessageBox (regra de ouro
+                # original, 2026-08-02) quando o cliente NAO estiver
+                # 100% concluido (falha, ou ainda esperando o PIN).
+                log(f"  OK: '{nome_cliente}' protocolado (PJe), WhatsApp e PROTOCOLADO.txt confirmados - "
+                    "avançando automaticamente (sem perguntar).")
+                _fechar_aba_atual_com_seguranca(driver, log)
+                continue
+
             # NUNCA abre a aba do proximo cliente sem decisao explicita do
-            # usuario, sucesso ou falha (ver _confirmar_avanco_pje) - regra
-            # de ouro reforcada 2026-08-02 depois de UFs sem validacao
-            # previa falharem em sequencia e o app abrir varias abas/pedir
-            # PIN de certificado sem pausar entre clientes.
+            # usuario quando o cliente NAO esta 100% concluido - regra de
+            # ouro reforcada 2026-08-02 depois de UFs sem validacao previa
+            # falharem em sequencia e o app abrir varias abas/pedir PIN de
+            # certificado sem pausar entre clientes.
             if not _confirmar_avanco_pje(driver, entrada, log, perguntar_fallback, sucesso, detalhe_erro, ao_concluir_cliente):
                 return True
             continue
@@ -1371,23 +1574,18 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
                 projudi_peticionar.preencher_ate_final_da_etapa_4(driver, dados, log)
                 projudi_peticionar.continuar_ate_protocolo(driver, dados, log)
                 sucesso_projudi = True
-                detalhe_projudi = (
-                    f"Autor e {len(dados.get('cnpjs_reus') or [])} reus validados; "
-                    "processo protocolado ate o fim (etapas 5 a 9)"
-                )
             except Exception as exc:
                 sucesso_projudi = False
                 detalhe_projudi = eproc_peticionar._mensagem_curta(exc)
                 _registrar_traceback_completo(f"Primeira tentativa do Projudi para '{nome_cliente}'")
                 log(f"  AVISO: traceback completo desta falha gravado em '{ARQUIVO_ERROS_DETALHADOS}'.")
 
+            if sucesso_projudi:
+                _concluir_projudi_com_sucesso(driver, dados, entrada, nome_cliente, log, ao_concluir_cliente)
+                continue
+
             pergunta_projudi = (
-                f"Peticao do Projudi protocolada para '{nome_cliente}': {detalhe_projudi}. "
-                "WhatsApp de notificacao ja disparado."
-                if sucesso_projudi else
                 f"O Projudi parou com segurança para '{nome_cliente}': {detalhe_projudi}."
-            )
-            pergunta_projudi += (
                 "\n\nResolver manualmente mantém este cliente bloqueando a fila. "
                 "Somente 'Próximo Cliente' autoriza abrir o seguinte."
             )
@@ -1398,9 +1596,10 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
                 log,
                 perguntar_fallback,
                 ao_concluir_cliente,
-                ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log),
+                ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log, ao_concluir_cliente),
             ):
                 return True
+            _fechar_aba_atual_com_seguranca(driver, log)
             continue
 
         if not _resolver_sistema_nao_treinado(driver, entrada, log, perguntar_fallback, ao_concluir_cliente):
