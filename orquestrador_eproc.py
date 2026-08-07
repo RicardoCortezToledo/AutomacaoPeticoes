@@ -1153,10 +1153,8 @@ def _tentar_retomar_tela_atual(driver, entrada, log):
         try:
             projudi_peticionar.entrar_por_certificado_e_aguardar(driver, log)
             projudi_peticionar.preencher_ate_final_da_etapa_4(driver, entrada["dados"], log)
-            return True, (
-                "Projudi retomado pela tela atual; autor e todos os reus foram validados. "
-                "Permaneceu na etapa 4, sem clicar em Proximo Passo"
-            )
+            projudi_peticionar.continuar_ate_protocolo(driver, entrada["dados"], log)
+            return True, "Projudi retomado pela tela atual e protocolado ate o fim."
         except Exception as exc:
             # Pedido explicito do usuario 2026-08-05: a mensagem curta
             # ("Message:.") que aparece na caixa de decisao nao tem
@@ -1186,10 +1184,8 @@ def _tentar_retomar_tela_atual(driver, entrada, log):
         try:
             projudi_peticionar.entrar_por_certificado_e_aguardar(driver, log)
             projudi_peticionar.preencher_ate_final_da_etapa_4(driver, entrada["dados"], log)
-            return True, (
-                "Projudi retomado pela tela atual; autor e todos os reus foram validados. "
-                "Permaneceu na etapa 4, sem clicar em Proximo Passo"
-            )
+            projudi_peticionar.continuar_ate_protocolo(driver, entrada["dados"], log)
+            return True, "Projudi retomado pela tela atual e protocolado ate o fim."
         except Exception as exc:
             # Pedido explicito do usuario 2026-08-05: a mensagem curta
             # ("Message:.") que aparece na caixa de decisao nao tem
@@ -1258,14 +1254,20 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
     """
     Depois de terminar TODA a fila eProc, processa um cliente por vez dos
     demais sistemas (e-SAJ, PJe, PJD/Projudi etc.). Pro e-SAJ (treinado -
-    ver _processar_cliente_esaj) e pro PJe, em QUALQUER UF (ver
-    _processar_cliente_pje), roda o fluxo automatico completo de
-    login+criacao da peticao+upload/classificacao de documentos, parando
-    antes de Assinar/Protocolar pra revisao humana. Pros demais sistemas
-    (Projudi, Portal do Advogado etc., ainda nao treinados), navega ate a
-    URL de login e BLOQUEIA (ver _resolver_sistema_nao_treinado) ate o
-    usuario dizer que terminou manualmente, pular, ou sair - nunca avanca
-    sozinho.
+    ver _processar_cliente_esaj) e pro Projudi (treinado - ver
+    projudi_peticionar.continuar_ate_protocolo, ligado ao orquestrador em
+    2026-08-06), roda o fluxo automatico completo ate PROTOCOLAR sozinho
+    (Projudi ainda para pro PIN nativo do token na assinatura de
+    documentos - usuario precisa estar por perto nesse ponto). Pro PJe, em
+    QUALQUER UF (ver _processar_cliente_pje), roda o fluxo automatico
+    completo de login+criacao da peticao+upload/classificacao de
+    documentos, mas para antes de Assinar/Protocolar pra revisao humana.
+    Pros demais sistemas (Portal do Advogado etc., ainda nao treinados),
+    navega ate a URL de login e BLOQUEIA (ver _resolver_sistema_nao_treinado)
+    ate o usuario dizer que terminou manualmente, pular, ou sair - nunca
+    avanca sozinho. Em TODOS os casos (mesmo os automaticos), uma
+    MessageBox bloqueia o avanco pro proximo cliente ate 'Proximo Cliente'
+    explicito - nunca abre a aba seguinte sozinho.
     'ao_focar_cliente(nome_cliente)', se fornecido, e chamado antes de
     processar cada cliente (ver processar_fila_eproc).
 
@@ -1367,10 +1369,11 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
             try:
                 projudi_peticionar.entrar_por_certificado_e_aguardar(driver, log)
                 projudi_peticionar.preencher_ate_final_da_etapa_4(driver, dados, log)
+                projudi_peticionar.continuar_ate_protocolo(driver, dados, log)
                 sucesso_projudi = True
                 detalhe_projudi = (
                     f"Autor e {len(dados.get('cnpjs_reus') or [])} reus validados; "
-                    "a tela permaneceu na etapa 4"
+                    "processo protocolado ate o fim (etapas 5 a 9)"
                 )
             except Exception as exc:
                 sucesso_projudi = False
@@ -1379,13 +1382,14 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
                 log(f"  AVISO: traceback completo desta falha gravado em '{ARQUIVO_ERROS_DETALHADOS}'.")
 
             pergunta_projudi = (
-                f"Etapa 4 do Projudi preparada para '{nome_cliente}': {detalhe_projudi}."
+                f"Peticao do Projudi protocolada para '{nome_cliente}': {detalhe_projudi}. "
+                "WhatsApp de notificacao ja disparado."
                 if sucesso_projudi else
                 f"O Projudi parou com segurança para '{nome_cliente}': {detalhe_projudi}."
             )
             pergunta_projudi += (
-                "\n\nA tela permanece neste cliente. 'Tentar Novamente' relê a etapa atual; "
-                "somente 'Próximo Cliente' autoriza abrir o seguinte."
+                "\n\nResolver manualmente mantém este cliente bloqueando a fila. "
+                "Somente 'Próximo Cliente' autoriza abrir o seguinte."
             )
             if not _bloquear_ate_decisao(
                 pergunta_projudi,

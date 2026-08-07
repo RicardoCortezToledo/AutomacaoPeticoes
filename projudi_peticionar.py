@@ -6,14 +6,24 @@ novamente nos frames e classifica o conteudo atual. Identidades de partes
 sao travadas pelo CPF/CNPJ exato; posicao de linha ou ordem de resultados
 nunca e usada como identidade.
 
-O protocolo final nao e clicado por este modulo enquanto os passos 5 a 9
-nao tiverem sido observados e validados ao vivo.
+Passos 5 a 9 mapeados e validados ao vivo em 2026-08-06 (protocolo real do
+cliente Rafaele Cristina Rodrigues Piloto, numero 181160656320260806222715)
+- ver 'continuar_ate_protocolo', ligada ao orquestrador no mesmo dia
+(pedido explicito do usuario): Projudi agora protocola sozinho ate o fim,
+igual ao e-SAJ. Continua parando pro PIN nativo do token na assinatura de
+documentos (etapa 8) - o usuario precisa estar por perto nesse ponto de
+qualquer forma.
 """
+import os
 import re
 import time
 import unicodedata
 
+import configuracoes
 import controle_execucao
+import telegram_alertas
+import verificar_minuta
+import whatsapp_client
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
     ElementNotInteractableException,
@@ -25,6 +35,38 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
+
+# Mapeamento fixo confirmado pelo usuario em 2026-08-06 (cliente Rafaele
+# Cristina Rodrigues Piloto, mapeamento ao vivo da etapa 8 "Juntada de
+# Documentos"): o Projudi tenta classificar automaticamente o "Tipo do
+# Arquivo" pelo nome do arquivo (bate direto pra Procuração, Comprovante de
+# Residência, Declaração de Hipossuficiência, Laudo Médico Oficial e Petição
+# Inicial), mas a lista fixa do Projudi e MUITO mais curta que a do e-SAJ
+# (30 opcoes) e nao tem categoria propria pra "Documentos Pessoais",
+# "Extratos Bancarios"/"Autorizacao de Quebra de Sigilo Bancario" nem
+# "Prints das Plataformas" - essas foram decididas manualmente com o usuario
+# e ficam fixas pra qualquer cliente/tribunal Projudi, igual a
+# CLASSIFICACAO_DOCUMENTOS_ESAJ em tj_browser.py. ORDEM IMPORTA (primeira
+# substring que bater vence).
+CLASSIFICACAO_DOCUMENTOS_PROJUDI = [
+    ("PROCURACAO", "Procuração"),
+    ("AUTORIZACAO DE QUEBRA DE SIGILO BANCARIO", "Comprovante de Pagamento"),
+    ("EXTRATOS BANCARIOS", "Comprovante de Pagamento"),
+    ("COMPROVANTE DE RESIDENCIA", "Comprovante de Residência"),
+    ("DECLARACAO DE HIPOSSUFICIENCIA", "Declaração de Hipossuficiência"),
+    ("DOCUMENTOS PESSOAIS", "CPF"),
+    ("DOCUMENTO PESSOAL", "CPF"),
+    ("LAUDO MEDICO", "Laudo Médico Oficial"),
+    ("PRINTS DAS PLATAFORMAS", "Outros"),
+    ("MINUTA", "Petição Inicial"),
+]
+
+# So usado quando o tipo escolhido acima for "Outros": preenche o campo
+# "Outros (Descrição)" que o Projudi exige nesse caso (ver spanDescricaoN,
+# habilitado via AJAX quando o select muda pra Outros).
+DESCRICAO_OUTROS_PROJUDI = [
+    ("PRINTS DAS PLATAFORMAS", "Prints das Plataformas"),
+]
 
 TENTATIVAS = 3
 # O Projudi faz varias navegacoes completas dentro do mesmo iframe. Em
@@ -633,16 +675,16 @@ def _selecionar_resultado_documento_exato(driver, documento, nome_esperado, log=
     # visivel. Volta ao pai e localiza o iframe que existe AGORA.
     driver.switch_to.parent_frame()
     _entrar_dialogo(driver)
-    # TIMEOUT*2 de proposito (nao so TIMEOUT) - confirmado ao vivo em
-    # 2026-08-06 (Rafaele, autor, PRIMEIRA parte processada na sessao): esta
-    # espera especifica (conteudo da tela apos _entrar_dialogo, nao a
-    # entrada no iframe em si - essa ja tem sua propria paciencia) estourou
-    # os 45s inteiros repetidas vezes so na primeira parte da sessao, mesmo
-    # com as folgas ja aplicadas em _entrar_dialogo/_entrar_dialogo_com_elemento.
-    # So chamada 1x por parte (nunca em loop apertado), entao um teto maior
-    # aqui nao atrasa o caminho feliz (que resolve em 1-2s) - so ajuda
-    # exatamente o caso lento que estava travando.
-    estado = WebDriverWait(driver, TIMEOUT * 2).until(
+    # Pedido explicito do usuario 2026-08-06: NAO adianta esperar mais aqui
+    # - quando o Projudi esta lento/travado na primeira parte da sessao
+    # (suspeita: aba em segundo plano, Chrome/Edge desacelera os timers JS
+    # de abas sem foco - ver polling 'SEI/SUPER nao encontrado' no console
+    # do proprio Projudi), nem 90s bastam, e a caixa de decisao vai aparecer
+    # de qualquer jeito. Preferencia confirmada: falhar RAPIDO (8s, nao
+    # TIMEOUT nem TIMEOUT*2) pra caixa de decisao aparecer logo - "Tentar
+    # Novamente" ja se mostrou sempre suficiente pra destravar (a essa
+    # altura o Projudi ja terminou de inicializar).
+    estado = WebDriverWait(driver, 8).until(
         lambda d: next(
             (
                 nome for nome in ("confirmacao", "enderecos")
@@ -664,7 +706,7 @@ def _selecionar_resultado_documento_exato(driver, documento, nome_esperado, log=
         driver.find_element(By.ID, "selectButton").click()
         driver.switch_to.parent_frame()
         _entrar_dialogo(driver, "enderecoSelecao")
-        WebDriverWait(driver, TIMEOUT * 2).until(
+        WebDriverWait(driver, 8).until(
             lambda d: "ENDERECOS" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
         )
 
@@ -1463,3 +1505,379 @@ def preencher_ate_final_da_etapa_4(driver, dados, log=print):
             continue
         raise ProjudiParou(f"tela '{etapa}' ainda nao e uma retomada segura do Projudi")
     raise ProjudiParou("Projudi mudou de tela vezes demais antes de concluir a etapa 4")
+
+
+def pular_representantes(driver, log=print):
+    """
+    Etapa 5 - Representantes: mapeada ao vivo em 2026-08-06 (cliente Rafaele)
+    e confirmada como "nao e uma informacao obrigatoria" pelo proprio
+    Projudi (nenhuma das partes dos casos do escritorio e incapaz/menor, que
+    e o unico cenario onde um representante legal seria necessario). Sempre
+    pula direto pro Proximo Passo.
+    """
+    if detectar_etapa(driver) != "representantes":
+        return False
+    entrar_conteudo(driver)
+    driver.find_element(By.ID, "nextButton").click()
+    _esperar_etapa(driver, "advogados")
+    _log(log, "  OK: Representantes pulado (nao obrigatorio; nenhuma parte incapaz).")
+    return True
+
+
+def pular_advogados(driver, log=print):
+    """
+    Etapa 6 - Advogados: mapeada ao vivo em 2026-08-06. O Projudi ja vincula
+    sozinho o advogado logado (certificado de VITOR ANDRE VIANA) como
+    procurador da parte autora assim que a tela abre - nao ha nada a
+    preencher, so avancar.
+    """
+    if detectar_etapa(driver) != "advogados":
+        return False
+    entrar_conteudo(driver)
+    driver.find_element(By.ID, "nextButton").click()
+    _esperar_etapa(driver, "informacoes_adicionais")
+    _log(log, "  OK: Advogados pulado (Projudi ja vinculou o advogado logado automaticamente).")
+    return True
+
+
+def preencher_informacoes_adicionais(driver, dados, log=print):
+    """
+    Etapa 7 - Informacoes Adicionais: unico campo obrigatorio observado ao
+    vivo em 2026-08-06 e "Valor da Causa" (#valorAcao). O campo tem mascara
+    JS propria (onkeyup="formataValor(this)") que so aceita digitos e
+    formata sozinha - por isso digita so os digitos, um de cada vez, igual
+    ao padrao ja usado pro PJe (_digitar_valor_mascarado).
+    """
+    if detectar_etapa(driver) != "informacoes_adicionais":
+        return False
+    entrar_conteudo(driver)
+    valor_causa = dados.get("valor_causa")
+    if not valor_causa:
+        raise ProjudiParou("valor da causa ausente na minuta")
+    campo = driver.find_element(By.ID, "valorAcao")
+    campo.click()
+    for ch in re.sub(r"\D", "", valor_causa):
+        campo.send_keys(ch)
+        time.sleep(0.08)
+    time.sleep(0.3)
+    _log(log, f"  OK: Valor da causa preenchido: R$ {valor_causa}.")
+    driver.find_element(By.ID, "nextButton").click()
+    _esperar_etapa(driver, "documentos")
+    return True
+
+
+def _tipo_documento_padrao_projudi(nome_arquivo):
+    nome_normalizado = _normalizar(nome_arquivo)
+    for chave, tipo in CLASSIFICACAO_DOCUMENTOS_PROJUDI:
+        if chave in nome_normalizado:
+            return tipo
+    return None
+
+
+def _descricao_outros_projudi(nome_arquivo):
+    nome_normalizado = _normalizar(nome_arquivo)
+    for chave, descricao in DESCRICAO_OUTROS_PROJUDI:
+        if chave in nome_normalizado:
+            return descricao
+    return None
+
+
+def _aguardar_assinatura_pin(driver, log=print, intervalo=4):
+    """
+    Espera indefinidamente o dialogo NATIVO de PIN do token (fora do DOM,
+    Selenium nao enxerga) que o Projudi abre depois de '#assinarButton'.
+    Mesmo padrao de 'entrar_por_certificado_e_aguardar' pro login inicial -
+    confirmado ao vivo 2026-08-06 que o Projudi pede o PIN de novo pra cada
+    lote de assinatura de documentos, nao reaproveita a sessao autenticada.
+    Nunca usa WebDriverWait com TIMEOUT fixo aqui: um timeout curto faria o
+    orquestrador declarar erro (MessageBox) enquanto o usuario ainda esta
+    digitando o PIN na janela nativa do assinador.
+    """
+    inicio = time.time()
+    proximo_aviso = 0
+    while True:
+        controle_execucao.verificar_pausa()
+        try:
+            botoes = driver.find_elements(By.ID, "closeButton")
+            if botoes and botoes[0].is_displayed():
+                return
+        except (StaleElementReferenceException, InvalidElementStateException):
+            # O iframe do dialogo pode ser recriado depois do PIN - relocaliza
+            # (sem a folga de _PRIMEIRA_ABERTURA_DIALOGO, ja consumida antes).
+            entrar_conteudo(driver)
+            try:
+                _entrar_dialogo(driver)
+            except Exception:
+                pass
+        decorrido = int(time.time() - inicio)
+        if decorrido >= proximo_aviso:
+            _log(log, "  Aguardando usuario concluir o PIN do token na janela nativa de assinatura...", "WARNING")
+            proximo_aviso = decorrido + intervalo
+        time.sleep(0.75)
+
+
+def enviar_e_classificar_documentos(driver, dados, log=print):
+    """
+    Etapa 8 - Juntada de Documentos: mapeada e validada ao vivo em
+    2026-08-06 (protocolo real do cliente Rafaele Cristina Rodrigues Piloto,
+    numero 181160656320260806222715).
+
+    Reusa 'dados["arquivos_upload"]' (ja filtrado/ordenado por
+    coletar_dados_cliente em eproc_peticionar.py - exclui 🔴, minuta antiga
+    duplicada, junta partes divididas) em vez de relistar a pasta do zero,
+    pra nao duplicar essas regras de exclusao aqui.
+
+    Fluxo confirmado: clicar "Adicionar" abre um dialogo "Inserir Arquivo"
+    com um campo de arquivo <input type=file multiple> que aceita varios
+    caminhos de uma vez (um por linha via send_keys). Cada arquivo vira uma
+    linha numa tabela com seu proprio <select name="tipos" id="tipoN"> - o
+    Projudi tenta identificar o tipo sozinho pelo nome do arquivo
+    ("O sistema tentara identificar o Tipo do Arquivo a partir do nome");
+    quando acerta (Procuracao, Comprovante de Residencia, Declaracao de
+    Hipossuficiencia, Laudo Medico Oficial, Peticao Inicial - confirmados ao
+    vivo) nao mexe; quando erra ou deixa em branco, forca pelo mapeamento
+    fixo CLASSIFICACAO_DOCUMENTOS_PROJUDI. "Outros" exige o campo
+    #descricoesN (span#spanDescricaoN, so aparece via AJAX depois do
+    select mudar). Depois de classificar tudo, "Assinar Arquivos"
+    (#assinarButton) abre o dialogo NATIVO (fora do DOM/Selenium) de PIN do
+    token - CORRIGIDO 2026-08-06 depois de observar ao vivo com o usuario
+    (cliente Rafaele): a hipotese inicial de "assina sozinho com o
+    certificado ja autenticado" estava ERRADA, o Projudi pede o PIN de novo
+    pra cada lote de assinatura de documentos, igual ao login inicial (ver
+    entrar_por_certificado_e_aguardar). Por isso a espera abaixo e
+    INDEFINIDA (sem TIMEOUT fixo) - um timeout curto aqui faria o
+    orquestrador achar que travou/deu erro e abrir a MessageBox enquanto o
+    usuario ainda esta digitando o PIN na janela nativa. Depois do OK do
+    PIN, o botao vira "Confirmar Inclusao" (#closeButton), que fecha o
+    dialogo e junta os documentos ao processo.
+    """
+    if detectar_etapa(driver) != "documentos":
+        return False
+    entrar_conteudo(driver)
+
+    caminhos_arquivos = dados.get("arquivos_upload") or []
+    if not caminhos_arquivos:
+        raise ProjudiParou("nenhum arquivo em dados['arquivos_upload'] para enviar")
+    nomes_pdf = [os.path.basename(c) for c in caminhos_arquivos]
+
+    driver.find_element(By.ID, "addButton").click()
+    _entrar_dialogo_com_elemento(driver, "conteudo")
+
+    caminhos = "\n".join(os.path.abspath(c) for c in caminhos_arquivos)
+    driver.find_element(By.ID, "conteudo").send_keys(caminhos)
+
+    selects_tipo = WebDriverWait(driver, TIMEOUT).until(
+        lambda d: d.find_elements(By.CSS_SELECTOR, "select[name='tipos']") or False
+    )
+    WebDriverWait(driver, TIMEOUT).until(
+        lambda d: len(d.find_elements(By.CSS_SELECTOR, "select[name='tipos']")) == len(nomes_pdf)
+    )
+
+    for indice, nome_arquivo in enumerate(nomes_pdf):
+        select_el = driver.find_element(By.ID, f"tipo{indice}")
+        sel = Select(select_el)
+        ja_detectado = sel.first_selected_option.get_attribute("value")
+        tipo_esperado = _tipo_documento_padrao_projudi(nome_arquivo)
+        if ja_detectado and ja_detectado != "0":
+            _log(log, f"  OK: '{nome_arquivo}' auto-classificado pelo Projudi como '{sel.first_selected_option.text}'.")
+            continue
+        if not tipo_esperado:
+            raise ProjudiParou(
+                f"'{nome_arquivo}' nao foi auto-classificado pelo Projudi e nao tem mapeamento fixo conhecido"
+            )
+        opcoes = [o for o in sel.options if _normalizar(o.text) == _normalizar(tipo_esperado)]
+        if len(opcoes) != 1:
+            raise ProjudiParou(f"tipo '{tipo_esperado}' nao e opcao exata e unica pra '{nome_arquivo}'")
+        sel.select_by_value(opcoes[0].get_attribute("value"))
+        time.sleep(1)
+        if _normalizar(tipo_esperado) == "OUTROS":
+            descricao = _descricao_outros_projudi(nome_arquivo)
+            if not descricao:
+                raise ProjudiParou(f"'{nome_arquivo}' classificado como 'Outros' sem descricao fixa conhecida")
+            campo_descricao = driver.find_element(By.ID, f"descricoes{indice}")
+            campo_descricao.clear()
+            campo_descricao.send_keys(descricao)
+            time.sleep(0.5)
+        _log(log, f"  OK: '{nome_arquivo}' classificado manualmente como '{tipo_esperado}'.")
+
+    driver.find_element(By.ID, "assinarButton").click()
+    _aguardar_assinatura_pin(driver, log)
+    _log(log, "  OK: documentos assinados.")
+    driver.find_element(By.ID, "closeButton").click()
+
+    entrar_conteudo(driver)
+    WebDriverWait(driver, TIMEOUT).until(
+        lambda d: len(_linhas_documentos_projudi(d)) >= len(nomes_pdf)
+    )
+    _log(log, f"  OK: {len(nomes_pdf)} documento(s) anexado(s) ao processo.")
+
+    driver.find_element(By.ID, "nextButton").click()
+    _esperar_etapa(driver, "caracteristicas")
+    return True
+
+
+def _linhas_documentos_projudi(driver):
+    return [tr for tr in driver.find_elements(By.CSS_SELECTOR, "table.resultTable tr") if tr.text.strip()]
+
+
+def preencher_caracteristicas_e_protocolar(driver, dados, log=print):
+    """
+    Etapa 9 - Caracteristicas do Processo (ultima etapa): mapeada e validada
+    ao vivo em 2026-08-06. Unico campo observado foi o radio obrigatorio
+    "Pedido de Urgencia" (#pedidoUrgenciaSim/#pedidoUrgenciaNao) - envolve
+    tutela/liminar/arresto. Decidido pela presenca da palavra "liminar" no
+    corpo da minuta (extrair_endereco.ler_paragrafos ja da acesso ao texto
+    completo) em vez de assumir sempre Nao, porque os casos de ludopatia do
+    escritorio costumam pedir liminar de bloqueio SISBAJUD e autoexclusao
+    centralizada.
+
+    O botao "Salvar" (#saveButton) desta etapa e o que efetivamente
+    PROTOCOLA o processo (confirmado ao vivo: cliente Rafaele Cristina
+    Rodrigues Piloto, protocolo 181160656320260806222715) - acao
+    irreversivel, so deve ser chamada depois de confirmacao explicita do
+    usuario no fluxo que invoca esta funcao.
+    """
+    if detectar_etapa(driver) != "caracteristicas":
+        return False
+    entrar_conteudo(driver)
+    pede_urgencia = bool(dados.get("pedido_urgencia"))
+    campo_id = "pedidoUrgenciaSim" if pede_urgencia else "pedidoUrgenciaNao"
+    driver.find_element(By.ID, campo_id).click()
+    _log(log, f"  OK: Pedido de Urgencia={'Sim' if pede_urgencia else 'Nao'}.")
+    driver.find_element(By.ID, "saveButton").click()
+    time.sleep(3)
+    entrar_conteudo(driver)
+    corpo = _normalizar(driver.find_element(By.TAG_NAME, "body").text)
+    if "PROTOCOLO DA PETICAO" not in corpo:
+        raise ProjudiParou("Salvar nao levou a tela de confirmacao de protocolo esperada")
+    _log(log, "  OK: processo protocolado no Projudi.")
+    return True
+
+
+_RE_PROTOCOLO_PETICAO = re.compile(r"Protocolo da peti[cç][aã]o\s*(\d+)", re.IGNORECASE)
+_RE_COMPETENCIA = re.compile(r"Compet[eê]ncia\s+(.+?)\s+Protocolo da peti[cç][aã]o", re.IGNORECASE)
+
+
+def _extrair_protocolo_e_juizo(texto_pagina):
+    """
+    Extrai o numero do protocolo da peticao e o Juizo/Competencia da tela
+    de confirmacao pos-Salvar (id='includeContent', ver
+    preencher_caracteristicas_e_protocolar). Diferente do eproc/PJe, o
+    Projudi NAO gera o numero unico do processo (CNJ) nesse momento - so
+    depois da distribuicao assincrona ("Numero unico sera gerado no
+    momento da distribuicao do processo", texto literal visto ao vivo) -
+    entao a notificacao usa o numero de PROTOCOLO da peticao, nao um
+    numero de processo distribuido.
+    """
+    m_protocolo = _RE_PROTOCOLO_PETICAO.search(texto_pagina)
+    protocolo = m_protocolo.group(1) if m_protocolo else None
+    m_juizo = _RE_COMPETENCIA.search(texto_pagina)
+    juizo = re.sub(r"\s+", " ", m_juizo.group(1)).strip() if m_juizo else None
+    return protocolo, juizo
+
+
+def notificar_protocolo_via_whatsapp(driver, dados, log=print):
+    """
+    Mesmo papel de eproc_peticionar.notificar_protocolo_via_whatsapp, so que
+    pro Projudi: le a tela de confirmacao que 'preencher_caracteristicas_e_protocolar'
+    ja deixou aberta, extrai o numero do PROTOCOLO da peticao e o Juizo, e
+    manda a notificacao pro contato configurado em
+    configuracoes.carregar_configuracoes()["whatsapp_numero"].
+
+    IMPORTANTE (diferenca do eproc/PJe): o Projudi ainda nao gerou o numero
+    unico do processo (CNJ) nesse momento - so na distribuicao assincrona,
+    que pode levar minutos/horas. A mensagem usa 'Protocolo da peticao'
+    explicitamente no lugar de 'Processo numero', pra nao fingir que ja
+    existe um numero de processo distribuido quando na verdade so existe
+    protocolo de peticao inicial.
+
+    Mesma cadeia de seguranca do eproc: mensagem sempre logada primeiro,
+    ate 3 tentativas de WhatsApp, fallback pro Telegram se todas falharem,
+    NUNCA levanta excecao pra fora (o protocolo real ja aconteceu antes
+    desta chamada).
+    """
+    entrar_conteudo(driver)
+    texto_pagina = driver.find_element(By.TAG_NAME, "body").text
+    protocolo, juizo = _extrair_protocolo_e_juizo(texto_pagina)
+    if not protocolo:
+        _log(log, "  AVISO: nao consegui extrair o numero do protocolo da tela de confirmacao - notificacao de WhatsApp NAO enviada.", "ERROR")
+        return None
+
+    nome_pasta = os.path.basename(dados["pasta_cliente"].rstrip("/\\"))
+    nome_cliente = verificar_minuta.nome_cliente_limpo(nome_pasta)
+    cpf_digitos = _digitos(dados.get("cpf_autor"))
+
+    linhas_mensagem = ["Processo protocolado (Projudi)", nome_cliente, f"Protocolo da peticao: {protocolo}"]
+    if juizo:
+        linhas_mensagem.append(juizo)
+    linhas_mensagem.append(f"Cpf {cpf_digitos}, Valor da causa: R$ {dados['valor_causa']}")
+    mensagem = "\n".join(linhas_mensagem)
+
+    _log(log, "=" * 70)
+    _log(log, "MENSAGEM A SER ENVIADA (Projudi - protocolo):")
+    _log(log, mensagem)
+    _log(log, "=" * 70)
+
+    numero_destino = configuracoes.carregar_configuracoes()["whatsapp_numero"]
+    _log(log, f"Enviando notificacao via WhatsApp para {numero_destino} (ate 3 tentativas)...")
+    whatsapp_ok = whatsapp_client.enviar_whatsapp_com_retentativas(
+        numero_destino, mensagem, log_fn=log, tentativas=3
+    )
+
+    if whatsapp_ok:
+        _log(log, "  OK: notificacao de WhatsApp enviada.")
+    else:
+        _log(log, "  AVISO: as 3 tentativas de WhatsApp falharam - acionando fallback pelo Telegram.", "ERROR")
+        telegram_ok = telegram_alertas.enviar_alerta(mensagem, log=log, ignorar_toggle=True)
+        if telegram_ok:
+            _log(log, f"  AVISO PARA O USUARIO: WhatsApp falhou pra '{nome_cliente}' - notificacao enviada pelo TELEGRAM como fallback.", "ERROR")
+        else:
+            _log(log, f"  ERRO CRITICO: WhatsApp E Telegram falharam pra '{nome_cliente}' - mensagem acima precisa ser encaminhada MANUALMENTE.", "ERROR")
+
+    return mensagem, whatsapp_ok
+
+
+def continuar_ate_protocolo(driver, dados, log=print):
+    """
+    Encadeia as etapas 5 a 9 a partir de onde 'preencher_ate_final_da_etapa_4'
+    parou (etapa 4 "partes", autor e reus prontos, tela ainda NAO avancou
+    pro "Proximo Passo"), ate o protocolo final do processo, e dispara a
+    notificacao de WhatsApp em seguida.
+
+    Mapeada e validada ao vivo em 2026-08-06 (cliente Rafaele Cristina
+    Rodrigues Piloto, protocolo 181160656320260806222715). Ligada ao
+    orquestrador em 2026-08-06 (pedido explicito do usuario, depois de ver
+    o Projudi parar sozinho na etapa 4 pro cliente Guido Ricardo Moro dos
+    Santos) - Projudi agora protocola sozinho ate o fim, igual ao e-SAJ
+    (unico outro sistema com essa governanca ate entao). Continua parando
+    de qualquer forma pro PIN nativo do token na assinatura de documentos
+    (ver _aguardar_assinatura_pin) - o usuario precisa estar por perto de
+    qualquer jeito nesse ponto.
+    """
+    for _ in range(7):
+        controle_execucao.verificar_pausa()
+        etapa = detectar_etapa(driver)
+        _log(log, f"  PROJUDI: tela observada antes da acao: {etapa} ({_url_interna(driver)}).")
+        if etapa == "partes":
+            entrar_conteudo(driver)
+            driver.find_element(By.ID, "nextButton").click()
+            _esperar_etapa(driver, "representantes")
+            continue
+        if etapa == "representantes":
+            pular_representantes(driver, log)
+            continue
+        if etapa == "advogados":
+            pular_advogados(driver, log)
+            continue
+        if etapa == "informacoes_adicionais":
+            preencher_informacoes_adicionais(driver, dados, log)
+            continue
+        if etapa == "documentos":
+            enviar_e_classificar_documentos(driver, dados, log)
+            continue
+        if etapa == "caracteristicas":
+            preencher_caracteristicas_e_protocolar(driver, dados, log)
+            notificar_protocolo_via_whatsapp(driver, dados, log)
+            return True
+        raise ProjudiParou(f"tela '{etapa}' inesperada entre a etapa 4 e o protocolo")
+    raise ProjudiParou("Projudi mudou de tela vezes demais antes de protocolar")

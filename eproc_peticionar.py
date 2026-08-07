@@ -397,6 +397,7 @@ def coletar_dados_cliente(pasta_cliente):
     info_endereco = extrair_endereco.extrair_endereco_e_uf_de_texto(texto)
     valor_causa = extrair_endereco.extrair_valor_causa(texto)
     foro_regional = extrair_endereco.extrair_foro_regional(texto)
+    pedido_urgencia = extrair_endereco.extrair_pedido_urgencia(texto)
     profissao_autor = extrair_endereco.extrair_profissao_autor(texto)
     nacionalidade_autor = extrair_endereco.extrair_nacionalidade_autor(texto)
     estado_civil_autor = extrair_endereco.extrair_estado_civil_autor(texto)
@@ -479,6 +480,7 @@ def coletar_dados_cliente(pasta_cliente):
         "logradouro": info_endereco["logradouro"],
         "foro_regional": foro_regional,
         "valor_causa": valor_causa,
+        "pedido_urgencia": pedido_urgencia,
         "cpf_autor": cpf_autor,
         "profissao_autor": profissao_autor,
         "nacionalidade_autor": nacionalidade_autor,
@@ -496,7 +498,7 @@ def coletar_dados_cliente(pasta_cliente):
 
     log("Dados extraidos da minuta:")
     log(f"   cidade={dados['cidade']} uf={dados['uf']} bairro={dados['bairro']} foro_regional={dados['foro_regional']}")
-    log(f"   valor_causa=R$ {dados['valor_causa']}")
+    log(f"   valor_causa=R$ {dados['valor_causa']} pedido_urgencia={dados['pedido_urgencia']}")
     log(f"   cpf_autor={dados['cpf_autor']} profissao_autor={dados['profissao_autor']} "
         f"nacionalidade={dados['nacionalidade_autor']} estado_civil={dados['estado_civil_autor']} "
         f"rg_autor={dados['rg_numero_autor']} {dados['rg_orgao_autor'] or ''}")

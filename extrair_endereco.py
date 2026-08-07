@@ -752,6 +752,20 @@ def extrair_valor_causa(texto):
     return m.group(1) if m else None
 
 
+def extrair_pedido_urgencia(texto):
+    """
+    Detecta se a minuta pede tutela de urgencia/liminar/arresto, procurando
+    literalmente a palavra "liminar" no corpo inteiro do texto. Confirmado
+    ao vivo em 2026-08-06 (cliente Rafaele Cristina Rodrigues Piloto,
+    Projudi-TJPR): os casos de ludopatia do escritorio costumam pedir
+    liminarmente o bloqueio SISBAJUD e a autoexclusao centralizada de
+    apostas, mesmo sem o marcador '[REG]' na pasta do cliente - por isso
+    essa extracao e literal (nao uma aproximacao por nome de pasta, como o
+    fluxo do PJe faz pra 'tutela_liminar' - ver orquestrador_eproc.py).
+    """
+    return "liminar" in texto.lower()
+
+
 def extrair_foro_regional(texto):
     """
     Extrai do cabecalho da minuta o Foro/Regional (ex.: "CENTRAL",
