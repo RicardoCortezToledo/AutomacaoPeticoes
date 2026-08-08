@@ -491,7 +491,9 @@ def processar_um_cliente_eproc(driver, entrada, log, perguntar_fallback):
 
             if etapa_retomada is None or etapa_retomada <= 2:
                 etapa_em_execucao = 2
-                if not eproc_peticionar.preencher_etapa2(driver):
+                if not eproc_peticionar.preencher_etapa2(
+                    driver, competencias_excluidas=dados.get("_eproc_competencias_excluidas")
+                ):
                     raise RuntimeError(
                         f"nao consegui incluir o assunto principal "
                         f"'{eproc_peticionar.TEXTO_ASSUNTO}' nem o fallback "
@@ -525,11 +527,77 @@ def processar_um_cliente_eproc(driver, entrada, log, perguntar_fallback):
             motivo = str(e) if isinstance(e, RuntimeError) else eproc_peticionar._mensagem_curta(e)
             log(f"ERRO: falha ao processar '{nome_cliente}': {motivo}", "ERROR")
 
+            # BUG REAL confirmado ao vivo 2026-08-08 (eproc-TJSC, cliente
+            # Fabricio Schmidt da Silva — [REG]): o erro nativo de
+            # duplicidade de Competencia as vezes so aparece DEPOIS da
+            # etapa 2 (na 1a consulta de Autor da etapa 3 - ver
+            # eproc_peticionar._consultar_e_incluir_parte), deixando o
+            # navegador numa tela de Erro "morta" sem nenhum formulario
+            # conhecido. A recuperacao automatica generica abaixo
+            # (detectar_etapa_atual + repetir a mesma etapa) NUNCA
+            # funcionaria aqui - a tela de Erro nao tem 'selTipoPessoa'
+            # nem nada reconhecivel, entao so desperdicaria as 3
+            # tentativas automaticas relendo uma pagina morta (visto ao
+            # vivo). Em vez disso: marca a Competencia usada como excluida
+            # pra este cliente, volta com driver.back() ate reconhecer a
+            # etapa 2/5 de novo, e forca a retomada direto na etapa 2 -
+            # preencher_etapa2 (chamada de novo com a exclusao) vai
+            # escolher automaticamente a PROXIMA Competencia civel segura
+            # da lista, sem nunca repetir a que ja falhou.
+            duplicidade_competencia = motivo.startswith("DUPLICIDADE_COMPETENCIA:")
+            if not finalizacao_iniciada and duplicidade_competencia and falhas_automaticas < TENTATIVAS_AUTOMATICAS_ETAPA:
+                falhas_automaticas += 1
+                valor_falho = getattr(driver, "_vitorbot_competencia_valor_usada", None)
+                if valor_falho:
+                    excluidas = dados.setdefault("_eproc_competencias_excluidas", set())
+                    excluidas.add(valor_falho)
+                    log(f"   Competencia value='{valor_falho}' marcada como excluida pra este cliente (nao sera tentada de novo).")
+
+                # BUG REAL confirmado ao vivo 2026-08-08: driver.back() as
+                # vezes serve uma copia da etapa 2 que NAO reflete o
+                # assunto ja incluido server-side, fazendo preencher_etapa2
+                # reincluir e DUPLICAR o assunto - essa duplicidade de
+                # ASSUNTO (nao de Competencia) e que causava o mesmo erro
+                # se repetir com QUALQUER Competencia depois. Usa o link do
+                # breadcrumb 'Assuntos' (navegacao de verdade, reflete o
+                # estado real do servidor) em vez de back() - confirmado
+                # pelo usuario que e o mesmo caminho que funciona manual.
+                voltou = eproc_peticionar.voltar_para_etapa2_via_link(driver)
+                etapa_apos_voltar = eproc_peticionar.detectar_etapa_atual(driver) if voltou else None
+
+                if etapa_apos_voltar == 2:
+                    etapa_retomada = 2
+                    log(
+                        f"RECUPERACAO AUTOMATICA {falhas_automaticas}/{TENTATIVAS_AUTOMATICAS_ETAPA}: "
+                        "erro de duplicidade de Competencia - voltei pra etapa 2/5 e vou tentar outra "
+                        "Competencia automaticamente, sem MessageBox.",
+                        "ERROR",
+                    )
+                    _aguardar_pagina_estavel(driver, log)
+                    time.sleep(1.5 * falhas_automaticas)
+                    continue
+
+                log(
+                    "   AVISO: nao consegui voltar pra etapa 2/5 depois do erro de duplicidade "
+                    f"(fiquei na etapa {etapa_apos_voltar or 'nao identificada'}) - caindo pro fluxo "
+                    "normal de decisao.",
+                    "ERROR",
+                )
+                # cai pro fluxo normal abaixo (decisao humana) - NUNCA cai
+                # no bloco de recuperacao automatica generico logo abaixo
+                # (ver 'not duplicidade_competencia' na condicao dele):
+                # a tela de Erro nao tem nenhum formulario reconhecivel,
+                # entao re-tentar a mesma etapa ali so desperdicaria as
+                # tentativas automaticas que restam (visto ao vivo).
+
             # Antes de incomodar o usuario, observa onde o navegador
             # realmente ficou e tenta novamente ao menos tres vezes. Se a
             # acao falhou no Python mas a pagina avancou, retoma da nova
-            # etapa em vez de repetir a anterior e duplicar dados.
-            if not finalizacao_iniciada and falhas_automaticas < TENTATIVAS_AUTOMATICAS_ETAPA:
+            # etapa em vez de repetir a anterior e duplicar dados. Pulado
+            # se ja era um erro de duplicidade de Competencia (ver acima -
+            # ou ja foi tratado com 'continue', ou a tela de Erro morta
+            # tornaria essa recuperacao generica inutil).
+            if not finalizacao_iniciada and not duplicidade_competencia and falhas_automaticas < TENTATIVAS_AUTOMATICAS_ETAPA:
                 falhas_automaticas += 1
                 etapa_detectada = eproc_peticionar.detectar_etapa_atual(driver)
                 if etapa_detectada:
@@ -562,6 +630,18 @@ def processar_um_cliente_eproc(driver, entrada, log, perguntar_fallback):
                 return False, motivo
 
             if decisao == "retry":
+                # Mesmo caso da recuperacao automatica acima: se o motivo
+                # foi o erro de duplicidade de Competencia, a tela atual
+                # (Erro) nao tem NADA reconhecivel - reler a etapa aqui so
+                # devolveria None/etapa_em_execucao de novo, fazendo
+                # 'Tentar Novamente' repetir a mesma etapa 3 quebrada. Faz
+                # a mesma manobra de voltar ate a etapa 2/5 antes de reler.
+                if duplicidade_competencia and not finalizacao_iniciada:
+                    # Mesmo motivo da recuperacao automatica: nunca usar
+                    # driver.back() aqui (serve copia stale da etapa 2 sem
+                    # o assunto ja incluido, causando reinclusao duplicada
+                    # - ver voltar_para_etapa2_via_link).
+                    eproc_peticionar.voltar_para_etapa2_via_link(driver)
                 etapa_detectada = eproc_peticionar.detectar_etapa_atual(driver)
                 if finalizacao_iniciada and etapa_detectada != 5:
                     log(

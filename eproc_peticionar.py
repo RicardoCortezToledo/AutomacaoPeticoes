@@ -1423,7 +1423,57 @@ def _pagina_tem_erro_duplicidade_eproc(driver):
     return "nao pode resultar em mais do que uma ocorrencia" in texto
 
 
-def preencher_etapa2(driver):
+def voltar_para_etapa2_via_link(driver, timeout=10):
+    """
+    Navega de volta pra etapa 2/5 (Assuntos) clicando no LINK do
+    breadcrumb 'Assuntos' (ex.: 'Informações do processo >> Assuntos >>
+    Partes Autoras >> Partes Rés >> Documentos', visivel no topo do
+    wizard) - NUNCA usa driver.back() pra essa retomada especifica.
+
+    BUG REAL confirmado ao vivo 2026-08-08 (eproc-TJSC, cliente Fabricio
+    Schmidt da Silva — [REG]): depois do erro nativo de duplicidade
+    aparecer DEPOIS da etapa 2 (na 1a consulta de Autor da etapa 3),
+    driver.back() as vezes devolve uma copia da etapa 2 que NAO reflete o
+    assunto ja incluido server-side (parece servir uma versao em cache de
+    ANTES da inclusao via AJAX) - preencher_etapa2 entao nao reconhecia o
+    assunto como ja incluido e reincluia ele de NOVO, criando uma SEGUNDA
+    entrada "Jogo e aposta" duplicada no lado do SERVIDOR (mesmo sem
+    aparecer duplicada no HTML renderizado). Essa duplicidade de ASSUNTO
+    (nao de Competencia, como a mensagem de erro sugere) e a causa raiz
+    real do erro "a combinacao ... nao pode resultar em mais do que uma
+    ocorrencia" se repetindo com QUALQUER Competencia escolhida depois -
+    confirmado ao vivo: as DUAS unicas opcoes de Competencia do TJSC pra
+    esse Assunto falharam identicamente, ate o usuario testar manualmente
+    e descobrir que reincluir o assunto (em vez de so avancar) era o
+    problema. Clicar no link do breadcrumb (navegacao de verdade, nao
+    cache do historico do navegador) reflete o estado REAL do servidor -
+    o mesmo caminho que o usuario confirmou funcionar manualmente.
+
+    Retorna True se confirmou a etapa 2/5 pelo titulo, False se nao achou
+    o link ou nao confirmou a tempo (quem chama decide o que fazer -
+    nunca finge sucesso).
+    """
+    candidatos = driver.find_elements(
+        By.XPATH,
+        "//a[normalize-space(translate(., "
+        "'ÁÀÃÂÉÈÊÍÓÔÕÚÇ', 'AAAAEEEIOOOUC'))='Assuntos']",
+    )
+    if not candidatos:
+        log("   AVISO: nao achei o link do breadcrumb 'Assuntos' pra voltar - a etapa 2/5 nao foi recarregada.")
+        return False
+    try:
+        candidatos[0].click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", candidatos[0])
+    try:
+        WebDriverWait(driver, timeout).until(EC.title_contains("2 de 5"))
+        return True
+    except Exception:
+        log("   AVISO: cliquei no link 'Assuntos' mas a etapa 2/5 nao confirmou a tempo.")
+        return False
+
+
+def preencher_etapa2(driver, competencias_excluidas=None):
     """
     Retorna True se incluiu Jogo/Aposta ou, se indisponivel, Dano material
     e avancou pra etapa 3/5; False se nenhum dos dois existir. Nunca inclui
@@ -1437,40 +1487,73 @@ def preencher_etapa2(driver):
 
     IMPORTANTE: a peticao SEMPRE fica na mesma regional/foro da minuta e
     so existem os dois niveis Jogo -> Dano material nessa regional.
+
+    'competencias_excluidas' (set de VALUES, opcional): usado quando esta
+    funcao e chamada de NOVO pro mesmo cliente depois de um
+    driver.back() vindo do erro de duplicidade detectado DEPOIS da etapa 2
+    (ver _consultar_e_incluir_parte/orquestrador_eproc - confirmado ao
+    vivo 2026-08-08 que esse erro pode so aparecer na 1a consulta de Autor
+    da etapa 3, nao imediatamente ao clicar 'Proxima' aqui) - nunca tenta
+    de novo uma Competencia ja comprovadamente ruim pra essa
+    Localidade+Classe+Assunto.
     """
     log("=" * 70)
     log("ETAPA 2/5 - Assuntos")
 
+    # Idempotente: se esta funcao ja rodou uma vez pra este cliente e um
+    # driver.back() trouxe de volta pra esta mesma tela (assunto ja
+    # incluido e salvo server-side na tabela "Assuntos selecionados"),
+    # buscar e clicar 'incluirAssunto' de novo arriscaria duplicar a linha
+    # - nunca confirmado se isso e inofensivo ou se e a PROPRIA causa do
+    # erro "mais do que uma ocorrencia". So pula a busca se o codigo
+    # principal ou o de fallback ja estiver visivel na pagina.
+    # BUG REAL confirmado ao vivo 2026-08-08 (eproc-TJSC, mesma sessao do
+    # cliente Fabricio Schmidt da Silva): CODIGO_ASSUNTO (pro texto
+    # "Jogo") e sempre None - o codigo REAL varia por arvore/tribunal e so
+    # e conhecido depois de _buscar_e_incluir_assunto resolver
+    # dinamicamente (ver docstring dessa funcao). "None in texto" levanta
+    # TypeError ("'in <string>' requires string as left operand, not
+    # NoneType"), quebrando a etapa 2 inteira ja na 1a chamada, antes
+    # mesmo de tentar buscar o assunto. Por isso a checagem de idempotencia
+    # usa o codigo REALMENTE incluido, guardado no proprio driver da vez
+    # anterior (mesmo padrao de driver._vitorbot_competencia_valor_usada),
+    # nunca a constante fixa (que pro assunto principal e sempre None).
     termo_incluido = TEXTO_ASSUNTO
-    incluido = _buscar_e_incluir_assunto(
-        driver, TEXTO_ASSUNTO, CODIGO_ASSUNTO, log
-    )
-
-    if not incluido:
-        log(
-            f"AVISO: assunto principal '{TEXTO_ASSUNTO}' nao encontrado nesta "
-            f"arvore - somente agora tentando o fallback "
-            f"'{TEXTO_ASSUNTO_FALLBACK}'."
-        )
+    codigo_assunto_ja_usado = getattr(driver, "_vitorbot_assunto_codigo_incluido", None)
+    if codigo_assunto_ja_usado and codigo_assunto_ja_usado in driver.find_element(By.TAG_NAME, "body").text:
+        incluido = codigo_assunto_ja_usado
+        termo_incluido = getattr(driver, "_vitorbot_assunto_termo_incluido", TEXTO_ASSUNTO)
+        log(f"OK: assunto '{termo_incluido}' (codigo {incluido}) ja estava incluido na tabela - nao mexendo.")
+    else:
         incluido = _buscar_e_incluir_assunto(
-            driver,
-            TEXTO_ASSUNTO_FALLBACK,
-            CODIGO_ASSUNTO_FALLBACK,
-            log,
+            driver, TEXTO_ASSUNTO, CODIGO_ASSUNTO, log
         )
-        if incluido:
-            termo_incluido = TEXTO_ASSUNTO_FALLBACK
 
-    if not incluido:
-        log(
-            f"AVISO: nem o assunto principal '{TEXTO_ASSUNTO}' nem o fallback "
-            f"'{TEXTO_ASSUNTO_FALLBACK}' foram encontrados. Nao vou escolher "
-            "outro assunto nem avancar.",
-            "ERROR",
-        )
-        return False
+        if not incluido:
+            log(
+                f"AVISO: assunto principal '{TEXTO_ASSUNTO}' nao encontrado nesta "
+                f"arvore - somente agora tentando o fallback "
+                f"'{TEXTO_ASSUNTO_FALLBACK}'."
+            )
+            incluido = _buscar_e_incluir_assunto(
+                driver,
+                TEXTO_ASSUNTO_FALLBACK,
+                CODIGO_ASSUNTO_FALLBACK,
+                log,
+            )
+            if incluido:
+                termo_incluido = TEXTO_ASSUNTO_FALLBACK
 
-    _confirmar_inclusao_assunto_se_necessario(driver, log)
+        if not incluido:
+            log(
+                f"AVISO: nem o assunto principal '{TEXTO_ASSUNTO}' nem o fallback "
+                f"'{TEXTO_ASSUNTO_FALLBACK}' foram encontrados. Nao vou escolher "
+                "outro assunto nem avancar.",
+                "ERROR",
+            )
+            return False
+
+        _confirmar_inclusao_assunto_se_necessario(driver, log)
 
     # 'incluido' guarda o CODIGO do assunto (nao so True/False) - confirma
     # que ele REALMENTE aparece na tabela de "Assuntos selecionados" antes
@@ -1496,6 +1579,14 @@ def preencher_etapa2(driver):
         f"OK: assunto confirmado na tabela antes de avancar: busca "
         f"'{termo_incluido}', codigo incluido={incluido}."
     )
+    # Guardado no driver pra a checagem de idempotencia no topo desta
+    # funcao (ver 'codigo_assunto_ja_usado' acima) reconhecer que o
+    # assunto ja foi incluido numa chamada anterior desta MESMA sessao
+    # (ex.: depois de um driver.back() por erro de duplicidade de
+    # Competencia), sem depender de CODIGO_ASSUNTO (sempre None pro
+    # assunto principal "Jogo").
+    driver._vitorbot_assunto_codigo_incluido = incluido
+    driver._vitorbot_assunto_termo_incluido = termo_incluido
 
     # BUG REAL confirmado ao vivo em 2026-08-02 (eproc-TJMG, cliente
     # Andreza Souza Rocha): "Cível" sem acento vira "CIVEL" (com E), NAO
@@ -1513,9 +1604,29 @@ def preencher_etapa2(driver):
             termo in norm for termo in termos_competencia_proibidos
         )
 
-    sel_comp = Select(WebDriverWait(driver, 10).until(
-        EC.presence_of_element_located((By.ID, "selNumCodCompetencia"))
-    ))
+    # Pedido explicito do usuario (Retry Minimo 3x): o combo de
+    # Competencia so aparece/popula por AJAX depois da inclusao do
+    # assunto ser confirmada - em momentos de servidor lento isso pode
+    # levar mais que 10s, e sem retry aqui a excecao propagava CRUA pra
+    # fora de preencher_etapa2 (nunca chegando a tentar selecionar nada),
+    # deixando a pagina parada com o assunto ja incluido mas a
+    # Competencia intocada.
+    sel_comp = None
+    ultimo_erro_combo = None
+    for tentativa_combo in range(1, 4):
+        try:
+            sel_comp = Select(WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.ID, "selNumCodCompetencia"))
+            ))
+            break
+        except Exception as e:
+            ultimo_erro_combo = e
+            log(f"   AVISO: combo de Competencia ainda nao apareceu (tentativa {tentativa_combo}/3): {_mensagem_curta(e)}")
+            time.sleep(1.5 * tentativa_combo)
+    if sel_comp is None:
+        log(f"AVISO: combo de Competencia (selNumCodCompetencia) nunca apareceu apos 3 tentativas: "
+            f"{_mensagem_curta(ultimo_erro_combo)}", "ERROR")
+        return False
     opcoes_comp_todas = [(o.get_attribute("value"), o.text) for o in sel_comp.options]
     opcoes_comp = [
         (valor, texto)
@@ -1562,8 +1673,18 @@ def preencher_etapa2(driver):
         if valor not in candidatos_valor_comp:
             candidatos_valor_comp.append(valor)
 
+    if competencias_excluidas:
+        excluidos_desta_lista = [v for v in candidatos_valor_comp if v in competencias_excluidas]
+        candidatos_valor_comp = [v for v in candidatos_valor_comp if v not in competencias_excluidas]
+        if excluidos_desta_lista:
+            log(
+                f"Competencia(s) ja testada(s) e recusada(s) pelo eProc com erro de duplicidade nesta "
+                f"mesma sessao do cliente, pulando: {excluidos_desta_lista}."
+            )
+
     if not candidatos_valor_comp:
-        log(f"AVISO: nenhuma opcao de Competencia civel encontrada. Opcoes seguras: {opcoes_comp}", "ERROR")
+        log(f"AVISO: nenhuma opcao de Competencia civel encontrada (fora as ja excluidas por duplicidade). "
+            f"Opcoes seguras: {opcoes_comp}", "ERROR")
         return False
 
     max_tentativas = min(3, len(candidatos_valor_comp))
@@ -1599,6 +1720,16 @@ def preencher_etapa2(driver):
 
         if "3 de 5" in driver.title:
             log(f"OK: chegou na etapa 3/5. Titulo: {driver.title}")
+            # BUG REAL confirmado ao vivo 2026-08-08 (eproc-TJSC, cliente
+            # Fabricio Schmidt da Silva — [REG]): o erro nativo de
+            # duplicidade pode NAO aparecer aqui - so mais tarde, na 1a
+            # consulta de Autor da etapa 3 (a validacao do backend parece
+            # ser lazy). Guarda o value da Competencia usada no proprio
+            # driver (mesmo padrao de _vitorbot_localidade_judicial_
+            # confirmada) pra quem chamar (orquestrador_eproc) poder
+            # excluir esse value e tentar outra Competencia se o erro so
+            # aparecer depois.
+            driver._vitorbot_competencia_valor_usada = valor_comp
             return True
 
         if _pagina_tem_erro_duplicidade_eproc(driver):
@@ -2242,6 +2373,95 @@ def _incluir_endereco_pessoa(driver, dados_pessoa, log_prefixo):
         ) from e
 
 
+def _consultar_parte_sem_cpf(driver, dados_pessoa, log_prefixo):
+    """
+    Fallback pro alert nativo "CPF inválido." que o eproc as vezes dispara
+    mesmo pra um CPF com digitos verificadores matematicamente corretos
+    (confirmado ao vivo 2026-08-08, eproc-TJSC, cliente Fabricio Schmidt
+    da Silva — [REG]: bug/particularidade do proprio site, nao erro de
+    digitacao - orientacao explicita do usuario). A consulta por CPF nesse
+    caso NUNCA vai funcionar - marca o checkbox 'Sem CPF' (sem id fixo
+    confirmado, achado pelo texto do <label>) e pesquisa pelo NOME da
+    pessoa em 'Pesquisar pelo nome' em vez do documento.
+
+    A pessoa provavelmente ainda nao esta cadastrada no eproc (a consulta
+    normal so funciona por CPF/CNPJ) - cai na tela de Cadastro igual ao
+    fluxo normal (ver _preencher_cadastro_pessoa_fisica), so que SEM o CPF
+    ter sido usado na busca - o AVISO de conferir manualmente se o CPF
+    real precisa ser associado ja e logado por quem chama esta funcao.
+
+    Levanta RuntimeError se o checkbox/campo de nome nao forem encontrados
+    na tela, ou se 'dados_pessoa' nao tiver o nome da pessoa - nunca clica
+    Consultar as cegas sem nada pra pesquisar. Retorna 'incluir' ou
+    'cadastrar', mesmo contrato de _achou_resultado_ou_cadastro.
+    """
+    nome_pessoa = (dados_pessoa or {}).get("nome")
+    if not nome_pessoa:
+        raise RuntimeError(
+            "eproc recusou o CPF como invalido e nao ha nome da pessoa disponivel pra "
+            "pesquisar via 'Sem CPF' - revisar manualmente."
+        )
+
+    labels_sem_cpf = driver.find_elements(
+        By.XPATH,
+        "//label[contains(translate(normalize-space(.), "
+        "'ÁÀÃÂÉÈÊÍÓÔÕÚÇ', 'AAAAEEEIOOOUC'), 'Sem CPF')]",
+    )
+    if not labels_sem_cpf:
+        raise RuntimeError(
+            "PAROU: nao achei o checkbox 'Sem CPF' na tela de consulta de partes - revisar manualmente."
+        )
+    label_checkbox = labels_sem_cpf[0]
+    for_id = label_checkbox.get_attribute("for")
+    if for_id:
+        campo_checkbox = driver.find_element(By.ID, for_id)
+    else:
+        campo_checkbox = label_checkbox.find_element(
+            By.XPATH, "preceding-sibling::input[@type='checkbox'][1]"
+        )
+    if not campo_checkbox.is_selected():
+        driver.execute_script("arguments[0].click();", campo_checkbox)
+    log(f"{log_prefixo}: checkbox 'Sem CPF' marcado - pesquisando por nome ('{nome_pessoa}') em vez de CPF.")
+
+    campos_nome = driver.find_elements(
+        By.XPATH,
+        "//label[contains(translate(normalize-space(.), "
+        "'ÁÀÃÂÉÈÊÍÓÔÕÚÇ', 'AAAAEEEIOOOUC'), 'Pesquisar pelo nome')]/following::input[1]",
+    )
+    if not campos_nome:
+        raise RuntimeError(
+            "PAROU: nao achei o campo 'Pesquisar pelo nome' na tela de consulta de partes - revisar manualmente."
+        )
+    campo_nome = campos_nome[0]
+    campo_nome.clear()
+    campo_nome.send_keys(nome_pessoa)
+
+    driver.find_element(By.ID, "btnConsultar").click()
+    log(f"{log_prefixo}: consultado por nome ('{nome_pessoa}', 'Sem CPF' marcado).")
+
+    def _achou(d):
+        try:
+            alerta = d.switch_to.alert
+            texto = alerta.text
+            alerta.accept()
+            log(f"   Alerta JS detectado e fechado (consulta por nome): '{texto}'")
+        except Exception:
+            pass
+        if d.find_elements(By.ID, "btnIncluir"):
+            return "incluir"
+        if d.find_elements(By.ID, "btnVoltar"):
+            return "cadastrar"
+        return False
+
+    try:
+        return WebDriverWait(driver, 12).until(_achou)
+    except Exception:
+        raise RuntimeError(
+            f"PAROU: consulta por nome ('Sem CPF') tambem nao encontrou resultado nem tela de "
+            f"cadastro pra {log_prefixo}."
+        ) from None
+
+
 def _consultar_e_incluir_parte(driver, tipo_pessoa, documento, log_prefixo, marcar_principal_sim, dados_pessoa=None):
     """
     marcar_principal_sim: SO se aplica ao autor (marcado como parte
@@ -2304,11 +2524,16 @@ def _consultar_e_incluir_parte(driver, tipo_pessoa, documento, log_prefixo, marc
     # o alerta acaba sendo descartado sozinho num estado imprevisivel.
     # Fecha esse alerta (se existir) a cada poll, antes de checar qual
     # tela apareceu: resultado normal ('btnIncluir') ou tela de cadastro
-    # ('btnVoltar').
+    # ('btnVoltar'). Guarda o texto do ultimo alerta visto (fora da
+    # closure) pra diagnosticar se o timeout foi causado por um alerta
+    # especifico (ver 'CPF invalido' abaixo).
+    ultimo_alerta = {"texto": None}
+
     def _achou_resultado_ou_cadastro(d):
         try:
             alerta = d.switch_to.alert
             texto = alerta.text
+            ultimo_alerta["texto"] = texto
             alerta.accept()
             log(f"   Alerta JS detectado e fechado: '{texto}'")
         except Exception:
@@ -2319,13 +2544,56 @@ def _consultar_e_incluir_parte(driver, tipo_pessoa, documento, log_prefixo, marc
             return "cadastrar"
         return False
 
+    # BUG REAL confirmado ao vivo 2026-08-08 (eproc-TJSC, cliente Fabricio
+    # Schmidt da Silva — [REG]): o eproc as vezes recusa um CPF com o
+    # alert() nativo "CPF inválido." mesmo com digitos verificadores
+    # matematicamente corretos (bug/particularidade do proprio site, nao
+    # erro de digitacao - confirmado pelo usuario). Nesse caso especifico
+    # (so faz sentido pra Pessoa Fisica), a consulta por CPF nunca vai
+    # funcionar - orientacao explicita do usuario: marcar o checkbox 'Sem
+    # CPF' e pesquisar pelo NOME em vez do documento (ver
+    # _consultar_parte_sem_cpf). 'usar_sem_cpf' fica True pelo resto desta
+    # chamada pra tambem usar esse caminho na segunda consulta (depois de
+    # cadastrar a pessoa - ver mais abaixo), que senao repetiria o mesmo
+    # erro usando o CPF de novo.
+    usar_sem_cpf = False
     try:
         resultado = WebDriverWait(driver, 12).until(_achou_resultado_ou_cadastro)
     except Exception:
-        raise RuntimeError(
-            f"PAROU: nao achei o resultado da consulta pra {log_prefixo} ({documento}) - "
-            "nem tabela de resultado nem tela de cadastro apareceram."
-        )
+        # BUG REAL confirmado ao vivo 2026-08-08 (eproc-TJSC, cliente
+        # Fabricio Schmidt da Silva — [REG]): o erro nativo de duplicidade
+        # "a combinacao entre Localidade, Classe, Assunto e Competencia
+        # nao pode resultar em mais do que uma ocorrencia" (mesmo bloqueio
+        # ja tratado em preencher_etapa2) as vezes so aparece AQUI, na 1a
+        # consulta de Autor da etapa 3 - nao imediatamente ao avancar da
+        # etapa 2 (validacao lazy do backend). Detecta especificamente
+        # esse caso (marcador 'DUPLICIDADE_COMPETENCIA:' no inicio da
+        # mensagem) pra orquestrador_eproc saber que precisa voltar pra
+        # etapa 2 e tentar outra Competencia, em vez de so re-tentar a
+        # mesma consulta numa pagina de erro morta.
+        if _pagina_tem_erro_duplicidade_eproc(driver):
+            raise RuntimeError(
+                "DUPLICIDADE_COMPETENCIA: o eProc bloqueou com 'a combinacao entre Localidade, Classe, "
+                "Assunto e Competencia nao pode resultar em mais do que uma ocorrencia' ao consultar "
+                f"{log_prefixo} ({documento}) - a Competencia escolhida na etapa 2 nao e segura pra essa "
+                "Localidade/Assunto."
+            ) from None
+
+        texto_alerta_norm = verificar_minuta._sem_acento(ultimo_alerta["texto"] or "").upper()
+        if tipo_pessoa == "PF" and "CPF" in texto_alerta_norm and "INVALID" in texto_alerta_norm:
+            log(
+                f"   AVISO: eproc recusou {documento} com o alert nativo 'CPF inválido' mesmo com "
+                "digitos verificadores matematicamente corretos - marcando 'Sem CPF' e pesquisando "
+                "por nome, conforme orientacao do usuario (2026-08-08). CONFERIR MANUALMENTE depois "
+                "se o CPF real precisa ser associado a essa parte no eproc."
+            )
+            resultado = _consultar_parte_sem_cpf(driver, dados_pessoa, log_prefixo)
+            usar_sem_cpf = True
+        else:
+            raise RuntimeError(
+                f"PAROU: nao achei o resultado da consulta pra {log_prefixo} ({documento}) - "
+                "nem tabela de resultado nem tela de cadastro apareceram."
+            ) from None
 
     if resultado == "cadastrar":
         # CPF/CNPJ ainda nao cadastrado no eproc - em vez de 'Voltar' (que
@@ -2445,25 +2713,36 @@ def _consultar_e_incluir_parte(driver, tipo_pessoa, documento, log_prefixo, marc
             return
 
         log(f"{log_prefixo}: apos 'Salvar', voltou pra tela de busca desta etapa - refazendo Consultar (agora {documento} ja esta cadastrado).")
-        _com_retry_stale(
-            driver,
-            f"selecionar Tipo Pessoa de novo ({log_prefixo})",
-            lambda: Select(driver.find_element(By.ID, "selTipoPessoa")).select_by_value(tipo_pessoa),
-        )
-        time.sleep(0.5)
-        _com_retry_stale(driver, f"preencher CPF/CNPJ de novo ({log_prefixo})", _preencher_documento)
-        _com_retry_stale(
-            driver,
-            f"clicar Consultar de novo ({log_prefixo})",
-            lambda: driver.find_element(By.ID, "btnConsultar").click(),
-        )
-        try:
-            WebDriverWait(driver, 12).until(lambda d: d.find_elements(By.ID, "btnIncluir"))
-        except Exception:
-            raise RuntimeError(
-                f"PAROU: depois de cadastrar {documento} ({log_prefixo}) e consultar de novo, "
-                "'Incluir' nao apareceu - revisar manualmente."
+        if usar_sem_cpf:
+            # Mesmo motivo da primeira consulta: reconsultar por CPF aqui
+            # bateria no MESMO alert 'CPF invalido' de novo. Repete o
+            # caminho 'Sem CPF' + nome.
+            resultado_retry = _consultar_parte_sem_cpf(driver, dados_pessoa, log_prefixo)
+            if resultado_retry != "incluir":
+                raise RuntimeError(
+                    f"PAROU: depois de cadastrar {documento} ({log_prefixo}) e pesquisar de novo por "
+                    "nome ('Sem CPF'), 'Incluir' nao apareceu - revisar manualmente."
+                )
+        else:
+            _com_retry_stale(
+                driver,
+                f"selecionar Tipo Pessoa de novo ({log_prefixo})",
+                lambda: Select(driver.find_element(By.ID, "selTipoPessoa")).select_by_value(tipo_pessoa),
             )
+            time.sleep(0.5)
+            _com_retry_stale(driver, f"preencher CPF/CNPJ de novo ({log_prefixo})", _preencher_documento)
+            _com_retry_stale(
+                driver,
+                f"clicar Consultar de novo ({log_prefixo})",
+                lambda: driver.find_element(By.ID, "btnConsultar").click(),
+            )
+            try:
+                WebDriverWait(driver, 12).until(lambda d: d.find_elements(By.ID, "btnIncluir"))
+            except Exception:
+                raise RuntimeError(
+                    f"PAROU: depois de cadastrar {documento} ({log_prefixo}) e consultar de novo, "
+                    "'Incluir' nao apareceu - revisar manualmente."
+                )
         # cai pro fluxo normal abaixo (marcar Principal se aplicavel + clicar Incluir)
 
     if marcar_principal_sim:

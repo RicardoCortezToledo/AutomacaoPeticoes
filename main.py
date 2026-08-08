@@ -42,6 +42,7 @@ Fluxo:
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 
@@ -367,6 +368,45 @@ def passo4_baixar_pastas_conferido(servico, clientes_folder_id):
     return clientes
 
 
+def _remover_arvore_local(caminho, log_fn=None):
+    """
+    shutil.rmtree(caminho) com retentativas - `OSError: [WinError 145] The
+    directory is not empty` acontece na pratica (visto ao vivo 2026-08-08,
+    pasta 'Assinados gov.br' de um cliente) quando algum processo externo
+    (indexacao do Windows, antivirus, sincronizacao de OneDrive/Drive)
+    ainda segura um arquivo por uma fracao de segundo bem no momento do
+    rmtree - o arquivo em si e removido, mas o rmdir final da pasta falha
+    porque o SO ainda nao "soltou" a entrada. Tenta 3x com pausa crescente
+    e, na 2a/3a tentativa, limpa o atributo somente-leitura de tudo que
+    sobrar (outra causa comum de travar a remocao no Windows) antes de
+    tentar de novo. NUNCA levanta excecao pra fora - se todas as
+    tentativas falharem, loga AVISO e retorna False, pra nunca derrubar o
+    pipeline inteiro (main.py) por causa de uma pasta orfa que nao foi
+    removida a tempo (ela so fica pra proxima execucao tentar de novo).
+    """
+    log_fn = log_fn or log
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            shutil.rmtree(caminho)
+            return True
+        except FileNotFoundError:
+            return True  # ja foi removida (ou nunca existiu) - sucesso
+        except OSError as e:
+            ultimo_erro = e
+            if tentativa < 3:
+                for raiz, _dirs, arquivos in os.walk(caminho):
+                    for nome_arquivo in arquivos:
+                        try:
+                            os.chmod(os.path.join(raiz, nome_arquivo), stat.S_IWRITE)
+                        except OSError:
+                            pass
+                time.sleep(0.8 * tentativa)
+
+    log_fn(f"  AVISO: nao consegui remover a pasta '{caminho}' apos 3 tentativas: {ultimo_erro}")
+    return False
+
+
 def _apagar_pasta_local_com_pendencia(nome_pasta_drive):
     """
     Quando um cliente com pendencia real de documentos (ex.: "(FALTA:
@@ -395,7 +435,7 @@ def _apagar_pasta_local_com_pendencia(nome_pasta_drive):
         return
 
     log(f"  OK: pasta local '{nome_pasta_seguro}' e resquicio de antes da pendencia ser detectada - apagando.")
-    shutil.rmtree(caminho_local)
+    _remover_arvore_local(caminho_local)
 
 
 def passo4b_limpar_pastas_distribuidas_no_drive(servico, clientes_folder_id):
@@ -448,7 +488,7 @@ def passo4b_limpar_pastas_distribuidas_no_drive(servico, clientes_folder_id):
             # A remocao foi religada em 2026-08-03 com autorizacao do usuario.
             # O filtro acima exige a palavra completa "DISTRIBUIDO"; portanto,
             # nomes como "NAO DISTRIBUIR" nao entram nesta rotina.
-            shutil.rmtree(caminho_local)
+            _remover_arvore_local(caminho_local)
             removidas += 1
 
     if removidas == 0:
@@ -591,7 +631,7 @@ def _remover_pastas_locais_sem_correspondencia_conferido(conferidas):
             f"  OK: '{nome_local}' nao esta mais '{EMOJI_CONFERIDO_OK} {PREFIXO_CONFERIDO}' no Drive "
             "(status mudou) - removendo a pasta local desatualizada."
         )
-        shutil.rmtree(caminho_local)
+        _remover_arvore_local(caminho_local)
 
 
 def _remover_pasta_local_desatualizada(nome_pasta_atual):
@@ -628,7 +668,7 @@ def _remover_pasta_local_desatualizada(nome_pasta_atual):
             continue
 
         log(f"  OK: pasta local desatualizada '{nome_existente}' (mesmo cliente de '{nome_pasta_atual}', nome antigo) - removendo.")
-        shutil.rmtree(caminho_existente)
+        _remover_arvore_local(caminho_existente)
 
 
 def _extrair_primeiro_parentese(nome):
@@ -886,25 +926,14 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
             clientes_prontos.append({"cliente": cliente, "dados": dados})
             continue
 
-        log("    Nenhum PDF de minuta na raiz; verificando minuta em 'Pasta de Seguranca'...")
-        verificacao = verificar_minuta.processar_pasta_cliente(pasta_local)
-
-        if not verificacao["caminho_docx"]:
-            log(f"    AVISO: nenhuma minuta de acao inicial encontrada em 'Pasta de Seguranca' de '{nome_cliente}'.")
-            continue
-
-        if verificacao["inconsistente"]:
-            _marcar_inconsistencia(
-                servico, cliente,
-                f"{verificacao['motivo']} em '{verificacao['caminho_docx']}'.",
-            )
-            nomes_inconsistentes.append(nome_limpo)
-            pendencias.append({
-                "nome": nome_limpo,
-                "descricao": f"possui {verificacao['motivo']} na minuta (Pasta de Segurança)",
-            })
-        else:
-            log(f"    OK: minuta '{os.path.basename(verificacao['caminho_docx'])}' sem sinais de inconsistencia.")
+        # Pedido explicito do usuario 2026-08-08: nao verifica mais a
+        # 'Pasta de Seguranca' como fallback pra achar a minuta em DOCX -
+        # ter o PDF oficial '🔵 CONFERIDO ... MINUTA' na RAIZ do cliente e
+        # o UNICO requisito. Sem ele, o cliente so e pulado (nao entra na
+        # fila, sem marcar inconsistencia) ate a minuta ser promovida pra
+        # PDF na raiz.
+        log(f"    AVISO: nenhum PDF de minuta na raiz de '{nome_cliente}' - pulando ate a minuta ser promovida pra PDF.")
+        continue
 
     # Sempre exclui a imagem antiga antes de decidir - nunca deixa um arquivo de
     # execucao anterior parado no disco, pra nao correr risco de reenviar (ou
