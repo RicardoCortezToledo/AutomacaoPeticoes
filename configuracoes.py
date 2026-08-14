@@ -18,8 +18,12 @@ credentials/telegram_config.json (JSON simples, sem lib de config).
 """
 import json
 import os
+import sys
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 ARQUIVO_CONFIG = os.path.join(BASE_DIR, "credentials", "configuracoes.json")
 
 # Contato padrao usado se credentials/configuracoes.json ainda nao existir -

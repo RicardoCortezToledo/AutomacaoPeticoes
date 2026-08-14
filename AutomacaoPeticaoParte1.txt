@@ -489,5 +489,33 @@ o que eu quero
 que o programa seja igual o agente autonomo, q ele va devagar, estude a tela toda, preenche o campo, pesquise, se der erro, qq exception no codigo, tente de novo, de outra maneira, olhe se tgem outra possibilidade de resolver, como uma IA, e nao como um burro desembestado apressado, doido pra me passar o comando para eu resolver
 cada erro em tela o sistema deve ter no minimo um loop de 3 tentativas, principalmente quando tem combobox, DIV flutuante, botoes que ao clicar da erro de JS, listas, etc.
 ---------------------------------------------------------------------------------------------
-adicione a regra de download do google drive o seguinte
-1) 
+ola Claude. Voltamos com forca total!
+vou tentar gastar menos tokens essa semana
+o site o  PJD, conforme vc ve no anexo 1, esta com o cadastro de peticionamento desabilitado
+ele mesmo pede para usarmos o https://projudi.tjgo.jus.br/ como fallback, como se ve no anexo 2.
+
+Vamos fazer o seguinte, vou mandando prints aos poucos aqui e vc vai memorizando
+1. coloque https://projudi.tjgo.jus.br/ como site principal e pjdgo como fallback no JSON
+2. ao abrir o site https://projudi.tjgo.jus.br/, clique no botao Acessar com Certificao Digital <input type=submit value="Acessar com Certificado Digital">
+3. apos usuario passar o token e senha, vc vera o anexo 3. clique no menu Processos <a href="
+#"  class="menuA">Processos</a>, submenu Cadastrar Processos <a href="ProcessoCivel?PaginaAtual=4&dependente=false&fisico=false">Cadastrar Processos</a>
+4. depois vc vera algo como o anexo 4. Selecione os radioButtons:
+	- 1o grau  <input type=radio id=grauProcesso1>
+	- Cível <input type=radio id=tipoProcessoCivel>
+	- Com gratuidade de justica <input type=radio id=comAssistencia>
+	- Sem dependencia  <input type=radio  id="semDependencia">
+5. Depois dos 4 radioButtons acima, vc vai focar no campo Comarca <input tye=text id="Comarca"> e digitar a comarca que esta na minuta 
+
+so ate ai
+codifique
+---------------------------------------------------------------------------------------------
+Iremos agora criar a versao 2.0 da ferramenta AutomacaoPeticoes
+O vitorBOT foi a 1a versao do peticionador nos sites. Agora eu terei que criar uma 2a versao para um 2o escritorio. E terao mais escritorios
+eu queria criar um projeto na pasta C:\desenv\AutomacaoPeticoes\Replicador Projeto AutomacaoPeticoes, totalmente visual, onde eu pudesse criar um novo "AutomacaoPeticoes", que ao clicar Novo Projeto abrisse uma tela para eu colocar o <nome do projeto>, label acima (onde hoje ta escrito VITORBOT), upload da imagem central (conforme anexo) e a conta Google Drive (onde ele deve se conectar para pegar dentro das pastas clientes/🔵 conferido, etc). 
+nao se preocupe quanto a questao da Autenhticator no google cloud para poder entrar, pq isso eu faco na mao
+ao Clicar em Salvar, ele pegaria a base do codigo e pastas em C:\desenv\AutomacaoPeticoes\GoogleDrive e jogaria toda para dentro da pasta C:\desenv\AutomacaoPeticoes\GoogleDrive\<nome do projeto>, ja colocaria a imagem na pasta C:\desenv\AutomacaoPeticoes\GoogleDrive\<nome do projeto>\imagens, entraria codigo, na funcao de interface e mudaria o nome do label acima, etc. A ideia seria vender para varios escritorios.
+Crie esse projeto completo la. 
+---------------------------------------------------------------------------------------------
+
+
+ 

@@ -49,6 +49,7 @@ import time
 import configuracoes
 import controle_execucao
 import drive_client
+import drive_config
 import eproc_peticionar
 import gerar_imagem_pendencias
 import orquestrador_eproc
@@ -65,12 +66,18 @@ if sys.stdout is not None:
 if sys.stderr is not None:
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-NOME_PASTA_PAI = "Torres & Viana"
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
+# "Pasta pai"/nome do PDF pipeline sao especificos de cada escritorio - vem
+# de credentials/drive_config.json (ver passo2_baixar_pipeline_pdf/
+# passo3_localizar_pasta_clientes), nunca fixos aqui, pra permitir que o
+# Replicador (C:\desenv\AutomacaoPeticoes\Replicador Projeto AutomacaoPeticoes)
+# gere copias deste projeto pra outros escritorios sem editar este arquivo.
 NOME_SUBPASTA_CLIENTES = "Clientes"
 PREFIXO_CONFERIDO = "CONFERIDO"
 EMOJI_CONFERIDO_OK = "🔵"
-NOME_PDF_PIPELINE = "Pipeline Ludopatia.pdf"
 NOME_PASTA_INCONSISTENCIA = "🔴 INCONSISTENCIA CONFERIDO"
 CAMINHO_IMAGEM_PENDENCIAS = os.path.join(BASE_DIR, "pendencias_clientes.png")
 
@@ -185,51 +192,102 @@ def passo1_autenticar():
 
 def passo2_baixar_pipeline_pdf(servico):
     log("=" * 70)
-    log(f"PASSO 2 - Procurando '{NOME_PDF_PIPELINE}' na pasta raiz configurada...")
-    itens = drive_client.listar_filhos(servico, drive_client.ROOT_FOLDER_ID)
-    pdf = next((i for i in itens if i["name"] == NOME_PDF_PIPELINE), None)
+    config = drive_config.carregar()
+    root_folder_id = config["root_folder_id"]
+    nome_pdf_pipeline = config["nome_pdf_pipeline"]
 
-    if not pdf:
-        log(f"AVISO: '{NOME_PDF_PIPELINE}' nao encontrado diretamente na pasta raiz. Pulando este passo.")
+    if not root_folder_id:
+        log("PASSO 2 - 'root_folder_id' nao configurado (credentials/drive_config.json) - pulando este passo.")
         return None
 
-    destino = os.path.join(BASE_DIR, NOME_PDF_PIPELINE)
+    log(f"PASSO 2 - Procurando '{nome_pdf_pipeline}' na pasta raiz configurada...")
+    itens = drive_client.listar_filhos(servico, root_folder_id)
+    pdf = next((i for i in itens if i["name"] == nome_pdf_pipeline), None)
+
+    if not pdf:
+        log(f"AVISO: '{nome_pdf_pipeline}' nao encontrado diretamente na pasta raiz. Pulando este passo.")
+        return None
+
+    destino = os.path.join(BASE_DIR, nome_pdf_pipeline)
     drive_client.baixar_arquivo_se_necessario(servico, pdf, destino, log=log)
-    log(f"OK: '{NOME_PDF_PIPELINE}' atualizado em: {destino}")
+    log(f"OK: '{nome_pdf_pipeline}' atualizado em: {destino}")
     return destino
 
 
-def passo3_localizar_pasta_clientes(servico):
-    log("=" * 70)
-    log(f"PASSO 3 - Localizando pasta '{NOME_PASTA_PAI}' > '{NOME_SUBPASTA_CLIENTES}'...")
-
-    # Busca global por nome (a pasta 'Torres & Viana' pode nao estar dentro da ROOT_FOLDER_ID
-    # da URL do Pipeline PDF - podem ser ramos diferentes do Drive).
+def _buscar_pasta_clientes_direto(servico):
+    """
+    Busca GLOBAL (Drive inteiro) por uma pasta chamada exatamente
+    'NOME_SUBPASTA_CLIENTES' - usada quando 'nome_pasta_pai' nao esta
+    configurado (escritorio novo, so garante que existe UMA pasta
+    "Clientes" em algum lugar da conta, sem saber o nome da pasta raiz
+    - pedido explicito do usuario ao planejar o Replicador). Se houver
+    mais de uma pasta com esse nome na conta, usa a primeira e avisa no
+    log, ja que nao ha como desambiguar sem mais informacao.
+    """
     resp = (
         servico.files()
         .list(
-            q=f"name = '{NOME_PASTA_PAI}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+            q=f"name = '{NOME_SUBPASTA_CLIENTES}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
             spaces="drive",
             fields="files(id, name)",
         )
         .execute()
     )
     candidatos = resp.get("files", [])
-
     if not candidatos:
-        raise RuntimeError(f"Pasta '{NOME_PASTA_PAI}' nao encontrada no Drive.")
+        raise RuntimeError(f"Nenhuma pasta '{NOME_SUBPASTA_CLIENTES}' encontrada no Drive.")
+    if len(candidatos) > 1:
+        log(f"AVISO: {len(candidatos)} pastas '{NOME_SUBPASTA_CLIENTES}' encontradas no Drive - usando a primeira.")
+    return candidatos[0]["id"]
 
-    pasta_pai = candidatos[0]
-    log(f"OK: pasta '{NOME_PASTA_PAI}' encontrada (id={pasta_pai['id']}).")
 
-    pasta_clientes = drive_client.encontrar_subpasta_por_nome(
-        servico, pasta_pai["id"], NOME_SUBPASTA_CLIENTES
-    )
-    if not pasta_clientes:
-        raise RuntimeError(f"Subpasta '{NOME_SUBPASTA_CLIENTES}' nao encontrada dentro de '{NOME_PASTA_PAI}'.")
+def passo3_localizar_pasta_clientes(servico):
+    log("=" * 70)
+    log("PASSO 3 - Localizando pasta de Clientes...")
+    config = drive_config.carregar()
 
-    log(f"OK: subpasta '{NOME_SUBPASTA_CLIENTES}' encontrada (id={pasta_clientes['id']}).")
-    return pasta_clientes["id"]
+    cache_id = config["pasta_clientes_id_cache"]
+    if cache_id:
+        try:
+            info = servico.files().get(fileId=cache_id, fields="id, name, trashed").execute()
+            if not info.get("trashed"):
+                log(f"OK: usando pasta '{NOME_SUBPASTA_CLIENTES}' ja memorizada (id={cache_id}).")
+                return cache_id
+            log("AVISO: pasta 'Clientes' memorizada foi excluida no Drive - buscando de novo.")
+        except Exception:
+            log("AVISO: pasta 'Clientes' memorizada nao existe mais no Drive - buscando de novo.")
+
+    nome_pasta_pai = config["nome_pasta_pai"]
+    if nome_pasta_pai:
+        log(f"Localizando pasta '{nome_pasta_pai}' > '{NOME_SUBPASTA_CLIENTES}'...")
+        resp = (
+            servico.files()
+            .list(
+                q=f"name = '{nome_pasta_pai}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+                spaces="drive",
+                fields="files(id, name)",
+            )
+            .execute()
+        )
+        candidatos = resp.get("files", [])
+        if not candidatos:
+            raise RuntimeError(f"Pasta '{nome_pasta_pai}' nao encontrada no Drive.")
+
+        pasta_pai = candidatos[0]
+        log(f"OK: pasta '{nome_pasta_pai}' encontrada (id={pasta_pai['id']}).")
+
+        pasta_clientes = drive_client.encontrar_subpasta_por_nome(
+            servico, pasta_pai["id"], NOME_SUBPASTA_CLIENTES
+        )
+        if not pasta_clientes:
+            raise RuntimeError(f"Subpasta '{NOME_SUBPASTA_CLIENTES}' nao encontrada dentro de '{nome_pasta_pai}'.")
+        pasta_clientes_id = pasta_clientes["id"]
+    else:
+        pasta_clientes_id = _buscar_pasta_clientes_direto(servico)
+
+    log(f"OK: subpasta '{NOME_SUBPASTA_CLIENTES}' encontrada (id={pasta_clientes_id}).")
+    drive_config.memorizar_pasta_clientes(pasta_clientes_id)
+    return pasta_clientes_id
 
 
 def _baixar_minuta_inicial_da_pasta_seguranca(servico, pasta_seguranca_id, destino_local_pasta_seguranca, log):

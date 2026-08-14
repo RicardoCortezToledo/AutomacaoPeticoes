@@ -65,9 +65,21 @@ def nome_cliente_limpo(nome_pasta_cliente):
     independente do status atual da pasta - usado, por exemplo, pra casar
     a linha certa na Treeview de fila da GUI com o cliente que esta sendo
     processado no momento.
+
+    BUG REAL confirmado ao vivo 2026-08-13 (PJe-TJCE, cliente Carlos
+    Henrique Alves Araújo — CONFERIDO [REG]): o marcador interno "[REG]"
+    (ver orquestrador_eproc._continuar_pje_da_etapa_atual - so sinaliza bet
+    regulamentada pro checkbox de acordo, nunca deveria aparecer em campo
+    nenhum) so era removido se estivesse entre PARENTESES - entre colchetes
+    ele sobrevivia e ia digitado de verdade no campo "Nome registrado neste
+    documento" do PJe (nome final: "Carlos Henrique Alves Araújo — [REG]"),
+    derrubando o INSERT no banco do PJe com
+    'org.hibernate.exception.DataException: could not execute batch'.
+    Colchetes agora sao removidos do mesmo jeito que parenteses.
     """
     texto = re.sub(r"^[^A-Za-z0-9]+", "", nome_pasta_cliente)
     texto = re.sub(r"\([^)]*\)", "", texto)
+    texto = re.sub(r"\[[^\]]*\]", "", texto)
     texto = re.sub(r"\bA\s+CONFERIR\b", "", texto, flags=re.IGNORECASE)
     texto = re.sub(r"\bCONFERIDO\b", "", texto, flags=re.IGNORECASE)
     texto = re.sub(r"\bDISTRIBU[IÍ]DO\b", "", texto, flags=re.IGNORECASE)

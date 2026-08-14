@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import sys
 from datetime import datetime, timezone
 
 from google.auth.exceptions import RefreshError
@@ -16,19 +17,37 @@ from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
+import drive_config
+
 # Escopo completo (leitura + escrita): alem de baixar as pastas dos clientes,
 # o passo de deteccao de inconsistencia precisa criar a subpasta
 # "🔴 INCONSISTENCIA CONFERIDO" dentro da pasta do cliente no Drive.
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 CREDENTIALS_DIR = os.path.join(BASE_DIR, "credentials")
 CLIENT_SECRET_FILE = os.path.join(CREDENTIALS_DIR, "client_secret.json")
 TOKEN_FILE = os.path.join(CREDENTIALS_DIR, "token.json")
 
-# ID da pasta raiz "Ludopatia" no Drive, extraido da URL fornecida:
-# https://drive.google.com/drive/u/2/folders/1RLW6l6JQy3XMgG52kPs9NC1yvyByJHns
-ROOT_FOLDER_ID = "1RLW6l6JQy3XMgG52kPs9NC1yvyByJHns"
+# Credencial SEPARADA e independente da de negocio acima - usada SO pelo
+# kill-switch remoto (ver verificar_bomba_ligada/obter_servico_licenca),
+# sempre autenticada como a conta pessoal do desenvolvedor
+# (LOGIN_HINT_LICENCA), nunca a conta do escritorio/cliente. Existir como um
+# client_secret/token proprios (nao o mesmo usado pro negocio) e proposital:
+# se fosse o mesmo client_secret.json do escritorio, um cliente inadimplente
+# poderia neutralizar a bomba mexendo no proprio projeto dele no Google
+# Cloud Console. client_secret_licenca.json e o MESMO arquivo em toda copia
+# gerada pelo Replicador (nunca gerado pelo cliente) - ver README de setup.
+# Escopo readonly (nao "drive" completo) porque a checagem so PRECISA listar
+# pastas/arquivos, nunca escrever - reduz o que essa credencial pode fazer
+# mesmo se vazar.
+SCOPES_LICENCA = ["https://www.googleapis.com/auth/drive.readonly"]
+CLIENT_SECRET_FILE_LICENCA = os.path.join(CREDENTIALS_DIR, "client_secret_licenca.json")
+TOKEN_FILE_LICENCA = os.path.join(CREDENTIALS_DIR, "token_licenca.json")
+LOGIN_HINT_LICENCA = "rcortez.toledo@gmail.com"
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
@@ -55,7 +74,7 @@ def _caminho_longo(caminho):
     return caminho
 
 
-def _rodar_flow_interativo(flow, tentativas=3):
+def _rodar_flow_interativo(flow, tentativas=3, login_hint=None):
     """
     Roda flow.run_local_server(port=0) com algumas retentativas. Visto ao
     vivo em 2026-07-31: mesmo com timeout_seconds=None (sem limite de
@@ -67,10 +86,15 @@ def _rodar_flow_interativo(flow, tentativas=3):
     WSGITimeoutError mesmo o usuario tendo clicado 'Continuar' normalmente
     na tela do Google. Cada retentativa abre uma NOVA aba/janela do
     navegador - avisa no console pra nao confundir o usuario.
+
+    'login_hint' (e-mail de credentials/drive_config.json, ver Replicador)
+    so pre-seleciona a conta na tela do Google - nao loga sozinho, o
+    usuario ainda precisa confirmar senha/2FA na conta certa.
     """
+    kwargs = {"login_hint": login_hint} if login_hint else {}
     for tentativa in range(1, tentativas + 1):
         try:
-            return flow.run_local_server(port=0)
+            return flow.run_local_server(port=0, **kwargs)
         except WSGITimeoutError:
             if tentativa == tentativas:
                 raise
@@ -80,20 +104,27 @@ def _rodar_flow_interativo(flow, tentativas=3):
             )
 
 
-def obter_credenciais():
+def _obter_credenciais(token_file, client_secret_file, scopes, login_hint):
+    """
+    Logica de autenticacao OAuth generica (le token salvo -> tenta refresh
+    -> senao roda o fluxo interativo) - usada tanto por obter_credenciais()
+    (credencial de negocio) quanto por obter_credenciais_licenca() (bomba),
+    cada uma com seu proprio arquivo de token/client_secret/escopo/hint, pra
+    nunca as duas identidades se misturarem num token so.
+    """
     creds = None
-    if os.path.exists(TOKEN_FILE):
-        # Le o JSON bruto em vez de usar from_authorized_user_file(TOKEN_FILE, SCOPES):
-        # esse metodo ignora o campo "scopes" salvo no arquivo e usa o SCOPES passado
+    if os.path.exists(token_file):
+        # Le o JSON bruto em vez de usar from_authorized_user_file(token_file, scopes):
+        # esse metodo ignora o campo "scopes" salvo no arquivo e usa o scopes passado
         # como parametro, entao um simples "issubset" contra creds.scopes nunca pega
         # um token salvo com escopo antigo (drive.readonly). O refresh_token e vinculado
         # ao escopo com que foi consentido - pedir refresh com escopo maior da
         # 'invalid_scope: Bad Request'; a unica saida e forcar um novo consentimento.
-        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+        with open(token_file, "r", encoding="utf-8") as f:
             info_salva = json.load(f)
         escopos_salvos = set(info_salva.get("scopes", []))
-        if set(SCOPES).issubset(escopos_salvos):
-            creds = Credentials.from_authorized_user_info(info_salva, SCOPES)
+        if set(scopes).issubset(escopos_salvos):
+            creds = Credentials.from_authorized_user_info(info_salva, scopes)
 
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
@@ -108,23 +139,38 @@ def obter_credenciais():
                 creds = None
 
         if not creds or not creds.valid:
-            if not os.path.exists(CLIENT_SECRET_FILE):
+            if not os.path.exists(client_secret_file):
                 raise FileNotFoundError(
-                    f"Nao encontrei {CLIENT_SECRET_FILE}. "
+                    f"Nao encontrei {client_secret_file}. "
                     "Baixe o client_secret.json no Google Cloud Console e salve nesse caminho."
                 )
-            flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_FILE, SCOPES)
-            creds = _rodar_flow_interativo(flow)
+            flow = InstalledAppFlow.from_client_secrets_file(client_secret_file, scopes)
+            creds = _rodar_flow_interativo(flow, login_hint=login_hint)
 
         os.makedirs(CREDENTIALS_DIR, exist_ok=True)
-        with open(TOKEN_FILE, "w", encoding="utf-8") as token:
+        with open(token_file, "w", encoding="utf-8") as token:
             token.write(creds.to_json())
 
     return creds
 
 
+def obter_credenciais():
+    login_hint = drive_config.carregar()["conta_google_email"] or None
+    return _obter_credenciais(TOKEN_FILE, CLIENT_SECRET_FILE, SCOPES, login_hint)
+
+
 def obter_servico():
     creds = obter_credenciais()
+    return build("drive", "v3", credentials=creds)
+
+
+def obter_credenciais_licenca():
+    """Credencial dedicada da bomba (ver comentario nas constantes acima) - login_hint SEMPRE fixo, nunca lido de drive_config.json (o cliente nao pode alterar essa conta)."""
+    return _obter_credenciais(TOKEN_FILE_LICENCA, CLIENT_SECRET_FILE_LICENCA, SCOPES_LICENCA, LOGIN_HINT_LICENCA)
+
+
+def obter_servico_licenca():
+    creds = obter_credenciais_licenca()
     return build("drive", "v3", credentials=creds)
 
 
@@ -247,6 +293,38 @@ def baixar_pasta_recursiva(servico, folder_id, destino_local, log=print):
         baixar_arquivo_se_necessario(servico, item, caminho_item, log=log)
 
     return destino_local
+
+
+def arquivo_existe_na_pasta(servico, folder_id, nome_arquivo):
+    """Verifica se existe um ARQUIVO (nao pasta) com nome exatamente igual (case-insensitive) dentro de 'folder_id'."""
+    nome_alvo = nome_arquivo.strip().lower()
+    itens = listar_filhos(servico, folder_id)
+    return any(
+        item["mimeType"] != FOLDER_MIME and item["name"].strip().lower() == nome_alvo
+        for item in itens
+    )
+
+
+def verificar_bomba_ligada(servico, nome_projeto):
+    """
+    Kill-switch remoto (pedido do usuario 2026-08-11): procura Google Drive
+    -> 'RoboPeticoes' -> '<nome_projeto>' -> arquivo 'bomba ligada.txt'. Se
+    existir, a automacao deste projeto (identificado por 'nome_projeto',
+    ver NOME_PROJETO em AutomacaoPeticoesGoogleDrive.py - o Replicador troca
+    esse valor pelo nome de cada copia gerada) deve ficar bloqueada -
+    tipicamente por falta de pagamento do escritorio.
+
+    Pasta 'RoboPeticoes' ou a subpasta do projeto ainda nao existirem no
+    Drive = sem bomba (nunca bloqueia por causa de uma estrutura que so nao
+    foi criada ainda).
+    """
+    pasta_robo = encontrar_subpasta_por_nome(servico, "root", "RoboPeticoes")
+    if not pasta_robo:
+        return False
+    pasta_projeto = encontrar_subpasta_por_nome(servico, pasta_robo["id"], nome_projeto)
+    if not pasta_projeto:
+        return False
+    return arquivo_existe_na_pasta(servico, pasta_projeto["id"], "bomba ligada.txt")
 
 
 def criar_pasta(servico, nome, pasta_pai_id):

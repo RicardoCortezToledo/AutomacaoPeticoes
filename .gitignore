@@ -26,3 +26,12 @@ pendencias_clientes.png
 # Cache Python.
 __pycache__/
 *.pyc
+
+# Artefatos locais de compilacao, ferramentas e assinaturas de clientes.
+build/
+dist/
+Claudia/
+.claude/
+bkpChaves/
+*.log
+*.p7s

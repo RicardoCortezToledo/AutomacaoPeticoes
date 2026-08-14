@@ -34,6 +34,7 @@ execucao real deve ser acompanhada de perto.
 """
 import datetime
 import os
+import sys
 import time
 import traceback
 
@@ -43,13 +44,17 @@ import tj_browser
 import eproc_peticionar
 import pje_peticionar
 import projudi_peticionar
+import projudi_go_peticionar
 from selenium.common.exceptions import UnexpectedAlertPresentException
 from selenium.webdriver.common.by import By
 
 _MAIUSCULAS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _MINUSCULAS = "abcdefghijklmnopqrstuvwxyz"
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 ARQUIVO_ERROS_DETALHADOS = os.path.join(BASE_DIR, "erros_detalhados.log")
 
 
@@ -965,6 +970,7 @@ def _continuar_pje_da_etapa_atual(driver, entrada, log, tutela_liminar):
                 jurisdicao_texto=dados["cidade"],
                 classe_texto=pje_peticionar.CLASSE_PADRAO_LUDOPATIA,
                 uf=entrada["uf"],
+                cep=dados.get("cep_autor"),
                 log=log,
             )
             continue
@@ -1068,7 +1074,7 @@ def _continuar_pje_da_etapa_atual(driver, entrada, log, tutela_liminar):
             # protocolo. So retorna cedo (o que ainda aciona a MessageBox,
             # como rede de seguranca) se a confirmacao realmente nao
             # aparecer dentro do timeout.
-            if pje_peticionar.aguardar_documentos_assinados(driver, log=log, timeout=180):
+            if pje_peticionar.aguardar_documentos_assinados(driver, log=log, timeout=600):
                 pje_peticionar._clicar_aba_processo(driver, "PROTOCOLAR INICIAL", log=log)
                 continue
             return (
@@ -1428,6 +1434,20 @@ def _tentar_retomar_tela_atual(driver, entrada, log, ao_concluir_cliente=None):
         sucesso, detalhe, concluido = _tentar_retomar_pje_atual(driver, entrada, log, ao_concluir_cliente)
         return sucesso, detalhe, concluido
 
+    if "projudi.tjgo" in url_lower or sistema_fila == "projudi-tjgo":
+        # Projudi-TJGO (software DIFERENTE do Projudi-TJPR - ver nota no
+        # topo de projudi_go_peticionar.py) - checado ANTES do bloco
+        # generico "projudi" abaixo, senao cairia por engano na logica do
+        # TJPR (ids/fluxo incompativeis) so por url_lower conter a
+        # substring "projudi". Retomada ainda NAO implementada pro
+        # Projudi-TJGO (ver processar_cliente_projudi_go - nao ha maquina
+        # de estados por etapa ainda) - nunca repete acao nenhuma aqui,
+        # so avisa.
+        return False, (
+            "Projudi-TJGO relido - retomada automatica ainda nao implementada "
+            "(ver orquestrador_eproc._tentar_retomar_tela_atual). Nenhuma acao anterior foi repetida."
+        ), False
+
     if "projudi" in url_lower or "projudi" in sistema_fila or "pjd" in sistema_fila:
         dados = entrada["dados"]
         nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
@@ -1677,6 +1697,45 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
                 perguntar_fallback,
                 ao_concluir_cliente,
                 ao_retomar=lambda: _tentar_retomar_tela_atual(driver, entrada, log, ao_concluir_cliente),
+            ):
+                return True
+            _fechar_aba_atual_com_seguranca(driver, log)
+            continue
+
+        if (entrada.get("sistema") or "").strip().lower() == "projudi-tjgo":
+            # Ligado ao orquestrador em 2026-08-10 (cliente Gilker
+            # Evangelista Duarte) - AINDA NAO protocola sozinho (ver
+            # projudi_go_peticionar.processar_cliente_projudi_go): so
+            # preenche o Passo 1 inteiro e sobe/classifica os documentos
+            # assinados do Passo 2. Por isso, diferente do bloco
+            # "projudi"/"pjd" (TJPR) acima, NUNCA chama
+            # _concluir_projudi_com_sucesso aqui (nenhum PROTOCOLADO.txt/
+            # WhatsApp) mesmo quando a funcao retorna True - sempre bloqueia
+            # pra revisao manual antes de protocolar de verdade.
+            try:
+                projudi_go_peticionar.processar_cliente_projudi_go(driver, dados, log)
+                detalhe_projudi_go = (
+                    "Passo 1 preenchido e documentos enviados/classificados - "
+                    "revisar a 'LISTA DE ARQUIVOS' (bug conhecido de duplicacao, ver "
+                    "projudi_go_peticionar.processar_cliente_projudi_go) e protocolar manualmente."
+                )
+            except Exception as exc:
+                detalhe_projudi_go = eproc_peticionar._mensagem_curta(exc)
+                _registrar_traceback_completo(f"Projudi-TJGO para '{nome_cliente}'")
+                log(f"  AVISO: traceback completo desta falha gravado em '{ARQUIVO_ERROS_DETALHADOS}'.")
+
+            pergunta_projudi_go = (
+                f"Projudi-TJGO (fluxo em construcao, nao protocola sozinho ainda) - '{nome_cliente}': "
+                f"{detalhe_projudi_go}"
+                "\n\nRevise a aba aberta. Somente 'Próximo Cliente' autoriza abrir o seguinte."
+            )
+            if not _bloquear_ate_decisao(
+                pergunta_projudi_go,
+                nome_cliente,
+                "Projudi-TJGO",
+                log,
+                perguntar_fallback,
+                ao_concluir_cliente=None,
             ):
                 return True
             _fechar_aba_atual_com_seguranca(driver, log)

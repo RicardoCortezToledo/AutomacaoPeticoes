@@ -23,6 +23,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 
 from selenium import webdriver
@@ -32,7 +33,10 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 PROFILE_DIR = os.path.join(BASE_DIR, "chrome_profile_whatsapp")
 DEBUG_PORT = "9230"
 
@@ -222,7 +226,40 @@ def enviar_whatsapp(numero, mensagem, log_fn=log):
     time.sleep(0.5)
     caixa_texto.send_keys(Keys.ENTER)
 
-    log_fn(f"Mensagem enviada para {numero} via WhatsApp Web.")
+    # BUG REAL confirmado ao vivo 2026-08-14 (notificacao do cliente Adriano
+    # Farias Souza Cavalcante, PJe-TJDFT): esta funcao SEMPRE reportava
+    # sucesso so por ter conseguido colar+Enter, sem NUNCA confirmar que a
+    # mensagem realmente apareceu enviada na conversa certa - a mensagem do
+    # Adriano simplesmente sumiu (nao apareceu nem no chat certo nem em
+    # nenhum outro chat aberto), e o robo reportou "OK" mesmo assim. Agora
+    # confirma de verdade: relê a ULTIMA bolha de mensagem ENVIADA (mesmo
+    # chat, atributo 'tail-out' do WhatsApp Web) e verifica que o texto bate
+    # com o comeco da mensagem que mandamos - se nao aparecer em ate 10s,
+    # levanta excecao (aciona o retry/fallback pro Telegram em vez de
+    # mentir sucesso).
+    primeira_linha = (mensagem.splitlines() or [mensagem])[0].strip()
+    try:
+        WebDriverWait(driver, 10).until(
+            lambda d: _ultima_mensagem_enviada_contem(d, primeira_linha)
+        )
+    except Exception:
+        raise RuntimeError(
+            f"a mensagem foi colada e Enter foi pressionado, mas ela NAO apareceu como enviada "
+            f"na conversa em ate 10s (comeco esperado: '{primeira_linha}') - envio nao confirmado."
+        )
+
+    log_fn(f"Mensagem enviada e CONFIRMADA na conversa para {numero} via WhatsApp Web.")
+
+
+def _ultima_mensagem_enviada_contem(driver, trecho_esperado):
+    """True se a ultima bolha de mensagem ENVIADA (nao recebida) visivel na conversa atual contiver 'trecho_esperado'."""
+    containers = driver.find_elements(By.CSS_SELECTOR, '[data-testid="msg-container"]')
+    for container in reversed(containers):
+        if container.find_elements(By.CSS_SELECTOR, '[data-testid="tail-out"]'):
+            return trecho_esperado in container.text
+        if container.find_elements(By.CSS_SELECTOR, '[data-testid="tail-in"]'):
+            return False  # bolha mais recente e uma mensagem RECEBIDA - a nossa nao apareceu ainda
+    return False
 
 
 def _mensagem_curta(excecao):

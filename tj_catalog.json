@@ -25,10 +25,12 @@
     "uf": "AM",
     "estado": "Amazonas",
     "tribunal": "Tribunal de Justiça do Estado do Amazonas",
-    "sistema": "e-SAJ",
-    "url_login_advogado": "https://consultasaj.tjam.jus.br/sajcas/login?service=https%3A%2F%2Fconsultasaj.tjam.jus.br%2Fpetpg%2Fj_spring_cas_security_check",
-    "observacoes": "URL padrão-ouro fornecida e verificada manualmente pelo usuário. Login CAS direto para o módulo 'petpg' (Peticionamento 1º Grau), pula a tela de escolha de instância. Testado em 21/07/2026: HTTP 200, formulário de login confirmado. Requer certificado digital ou cadastro prévio de usuário e-SAJ.",
-    "confianca": "alta"
+    "sistema": "Projudi",
+    "url_login_advogado": "https://projudi.tjam.jus.br/projudi/",
+    "sistema_fallback": "e-SAJ",
+    "url_login_fallback": "https://consultasaj.tjam.jus.br/sajcas/login?service=https%3A%2F%2Fconsultasaj.tjam.jus.br%2Fpetpg%2Fj_spring_cas_security_check",
+    "observacoes": "CORRIGIDO 2026-08-14 (caso real - cliente Deybson Araújo Pontes travado no login e-SAJ, 'Usuário e/ou senha inválidos' mesmo com certificado habilitado): a FAQ oficial do TJAM (tjam.jus.br/.../997-faq-peticionamento-eletronico) diz textualmente 'O e-SAJ somente deve ser utilizado para peticionamento em processos ainda não migrados para o PROJUDI' - ou seja, PETIÇÃO INICIAL NOVA precisa ir pelo Projudi, não pelo e-SAJ (que virou só peticionamento intermediário de processos antigos legados). e-SAJ vira fallback (nunca apagado, so por garantia). NAO CONFIRMADO AINDA se este Projudi-TJAM usa a mesma estrutura classica de framesets do Projudi-TJPR (ver projudi_peticionar.py) ou uma estrutura diferente tipo Projudi-TJGO (que precisou de modulo dedicado, projudi_go_peticionar.py, sistema 'projudi-tjgo' separado) - usa o roteamento generico 'Projudi' por enquanto; se a automacao falhar de forma estranha no TJAM, pode ser sinal de que precisa de modulo dedicado igual o GO.",
+    "confianca": "media"
   },
   "AP": {
     "uf": "AP",
@@ -69,9 +71,11 @@
     "uf": "GO",
     "estado": "Goiás",
     "tribunal": "Tribunal de Justiça do Estado de Goiás",
-    "sistema": "PJD",
-    "url_login_advogado": "https://pjd.tjgo.jus.br/",
-    "observacoes": "Testado em 21/07/2026: a URL já carrega diretamente um formulário de login (campos Usuario/Senha + opção 'Acessar com Certificado Digital'), sem nenhuma tela intermediária de escolha de instância. TJGO está em transição do sistema Projudi (https://projudi.tjgo.jus.br/LogOn) para o novo PJD-TJGO; ambos compartilham a mesma base de dados e coexistem (algumas funcionalidades ainda remetem o usuário de volta ao Projudi). Recomenda-se confirmar periodicamente com o tribunal/OAB-GO qual é o portal oficial vigente, por isso confiança mantida como média (incerteza é sobre qual sistema é o 'oficial' no momento, não sobre a tela de login em si).",
+    "sistema": "projudi-tjgo",
+    "url_login_advogado": "https://projudi.tjgo.jus.br/",
+    "sistema_fallback": "PJD",
+    "url_login_fallback": "https://pjd.tjgo.jus.br/",
+    "observacoes": "ATUALIZADO 2026-08-09 (confirmado ao vivo pelo usuário): o PJD-TJGO (https://pjd.tjgo.jus.br/) está com o cadastro de peticionamento DESABILITADO e o próprio site orienta usar o Projudi-TJGO (https://projudi.tjgo.jus.br/) como alternativa - por isso a prioridade foi invertida (Projudi agora é o sistema principal, PJD vira fallback). IMPORTANTE: este Projudi-TJGO é uma versão DIFERENTE do Projudi-TJPR (ver projudi_peticionar.py, baseado em framesets legados mainFrame/userMainFrame) - não usa frameset, tem URLs/ids próprios (ex.: 'Cadastrar Processos' é a URL direta 'ProcessoCivel?PaginaAtual=4&dependente=false&fisico=false'). Mapeamento ao vivo em andamento em projudi_go_peticionar.py (novo módulo dedicado, ainda não ligado ao orquestrador - 'sistema' usa o valor distinto 'projudi-tjgo', que NÃO cai no roteamento genérico 'projudi'/'pjd' do orquestrador, justamente pra não rodar por engano a lógica do TJPR contra o TJGO). Login: botão 'Acessar com Certificado Digital' (<input type=submit value=\"Acessar com Certificado Digital\"> - cuidado, existe um botão parecido 'Cadastro com Certificado Digital' pra quem ainda não tem cadastro, nunca usar esse). Cadastro de Processo Comum, Passo 1: radios grauProcesso1 (1º Grau) / tipoProcessoCivel (Cível) / comAssistencia (Com Gratuidade da Justiça) / semDependencia (Sem Dependência), depois campo Comarca (autocomplete, id 'Comarca') com o texto da comarca da minuta.",
     "confianca": "media"
   },
   "MA": {

@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -65,7 +66,10 @@ CLASSIFICACAO_DOCUMENTOS_ESAJ = [
 CLASSIFICACAO_DOCUMENTOS_ESAJ_FALLBACK = [
     ("COMPROVANTE DE RESIDENCIA", "Documentos Pessoais"),
 ]
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 PROFILE_DIR = os.path.join(BASE_DIR, "edge_profile")
 
 # Certificado padrao pro login automatico no e-SAJ (ver memoria de projeto

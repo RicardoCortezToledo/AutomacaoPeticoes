@@ -4,10 +4,14 @@ programa detecta uma inconsistencia e cria a pasta "🔴 INCONSISTENCIA CONFERID
 """
 import json
 import os
+import sys
 
 import requests
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 CONFIG_FILE = os.path.join(BASE_DIR, "credentials", "telegram_config.json")
 
 # Chave-mestra pra desligar TODO o disparo de mensagens/fotos do Telegram

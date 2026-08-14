@@ -23,12 +23,16 @@ vivo contra a janela real "Introduzir PIN" (2026-07-26/27).
 """
 import json
 import os
+import sys
 import time
 
 from pywinauto import Desktop
 from pywinauto.keyboard import send_keys
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 TOKENS_FILE = os.path.join(BASE_DIR, "credentials", "tokens_certificados.json")
 
 NOMES_BOTAO_CONFIRMAR = ("OK", "CONFIRMAR", "ENTRAR", "ACESSAR", "CONTINUAR", "AVANCAR", "PROSSEGUIR")

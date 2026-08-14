@@ -11,6 +11,7 @@ erro), salva o log em log.txt e reabilita o botao "Iniciar" pra rodar de
 novo - a janela NUNCA se fecha sozinha, so pelo botao "Sair" ou pelo X.
 """
 import os
+import sys
 import threading
 import time
 import traceback
@@ -22,6 +23,7 @@ from PIL import Image
 
 import configuracoes
 import controle_execucao
+import drive_client
 import extrair_endereco
 import main as pipeline
 import whatsapp_client
@@ -29,29 +31,49 @@ import whatsapp_client
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 LOG_FILE = os.path.join(BASE_DIR, "log.txt")
 CAMINHO_IMAGEM_INICIAL = os.path.join(BASE_DIR, "Imagens", "vitorBOT.jpg")
+
+# Nome exato da subpasta em Google Drive -> "RoboPeticoes" -> "<este nome>"
+# usada pelo kill-switch remoto (ver drive_client.verificar_bomba_ligada /
+# _iniciar_verificacao_bomba) - o Replicador troca esse valor pelo nome de
+# cada copia gerada, igual ja faz com o titulo da janela.
+NOME_PROJETO = "VitorBOT"
 
 # Fracao da area central (largura/altura) ocupada pela imagem inicial.
 FRACAO_IMAGEM = 0.6
 
-# Paleta marrom (mesma do Zodock2.py, C:\desenv\Zodock\Zodock2.py) - pedido
-# do usuario pra deixar a interface do VitorBot com a mesma identidade
-# visual de outro app interno da equipe.
-BG_MAIN = "#463F3F"          # Fundo marrom-acinzentado da janela
-BG_CARD = "#514A4A"          # Fundo dos cards/painéis (levemente mais claro)
-TEXT_PRIMARY = "#F8FAFC"     # Texto principal (branco suave)
-TEXT_SECONDARY = "#B9AFAF"   # Texto secundário (cinza-marrom claro)
-COLOR_ACCENT = "#2563EB"     # Azul royal principal
+# Paleta com 2 temas (botao "Tema Claro"/"Tema Escuro" no cabecalho, ver
+# btn_tema/_alternar_tema) - cada constante de cor de fundo/texto e uma
+# tupla (cor_no_tema_claro, cor_no_tema_escuro), padrao nativo do
+# customtkinter: todo widget ctk.CTk* troca de cor sozinho quando
+# ctk.set_appearance_mode() muda, sem precisar recriar nada. O tema Escuro
+# nasce com a cor escolhida no Replicador (BG_MAIN[1]); o tema Claro usa
+# paleta fixa. Os 4 widgets tk/ttk puros (log_text, listbox_ordem_config e
+# as 2 Treeview) NAO seguem esse mecanismo automatico - usam _cor_no_modo()
+# na criacao e sao reconfigurados a mao em _aplicar_tema_tk_ttk.
+BG_MAIN = ("#EDE8DE", "#463F3F")          # Fundo da janela (claro, escuro - cor escolhida no Replicador)
+BG_CARD = ("#F7F4EC", "#3A3A3A")          # Fundo dos cards/painéis
+TEXT_PRIMARY = ("#1F2937", "#F8FAFC")     # Texto principal
+TEXT_SECONDARY = ("#6B6357", "#B9AFAF")   # Texto secundário
+COLOR_ACCENT = "#2563EB"     # Azul royal principal (igual nos 2 temas)
 COLOR_ACCENT_HOVER = "#1D4ED8"
-COLOR_HOVER = "#5A5252"      # Hover de botões secundários
-COLOR_RED = "#EF4444"        # Vermelho suave para alertas/perigo
+COLOR_HOVER = ("#E3DDD0", "#5A5252")      # Hover de botões secundários
+COLOR_RED = "#EF4444"        # Vermelho suave para alertas/perigo (igual nos 2 temas)
 COLOR_RED_HOVER = "#DC2626"
-COLOR_GREEN = "#16A34A"      # Verde para a acao de retomar o robo
+COLOR_GREEN = "#16A34A"      # Verde para a acao de retomar o robo (igual nos 2 temas)
 COLOR_GREEN_HOVER = "#15803D"
-COLOR_BLUE_DARK = "#5A5252"  # Fundo de cabeçalhos de tabela
-COLOR_BORDER = "#6B6060"     # Borda sutil de cards
+COLOR_BLUE_DARK = ("#DDD6C7", "#5A5252")  # Fundo de cabeçalhos de tabela
+COLOR_BORDER = ("#D8D2C4", "#6B6060")     # Borda sutil de cards
+
+
+def _cor_no_modo(cor):
+    """Extrai o valor (string hex) certo de uma tupla de cor (claro, escuro) pro modo de aparência ATUAL do customtkinter."""
+    return cor[0] if ctk.get_appearance_mode() == "Light" else cor[1]
 
 
 class AutomacaoDriveApp(ctk.CTk):
@@ -94,24 +116,125 @@ class AutomacaoDriveApp(ctk.CTk):
 
         # NAO inicia a automacao sozinha - so quando o usuario clicar em "Iniciar".
 
+        # Kill-switch remoto (bomba) - dispara JA na abertura do programa,
+        # antes de qualquer clique, pra checar Google Drive -> RoboPeticoes
+        # -> NOME_PROJETO -> "bomba ligada.txt" em paralelo (thread) sem
+        # travar a UI, e desabilita "Iniciar" na hora se ja achar a bomba
+        # ligada. Essa e SO a checagem de abertura, pra feedback imediato -
+        # executar_pipeline() faz a SUA PROPRIA checagem fresca (via
+        # _checar_bomba_agora) toda vez que "Iniciar"/"Iniciar novamente" e
+        # clicado, nunca reaproveitando so este resultado (ver
+        # _checar_bomba_agora pro motivo).
+        #
+        # FAIL-CLOSED de proposito (pedido do usuario 2026-08-12): conectar
+        # em rcortez.toledo@gmail.com pra essa checagem e condicao pro
+        # VitorBOT (e todas as copias geradas pelo Replicador) continuar
+        # funcionando - se a checagem falhar (sem internet, token revogado,
+        # API fora do ar etc.) o programa NAO pode seguir como se estivesse
+        # tudo bem. Nesse caso bloqueia igual a bomba ligada, mas com uma
+        # mensagem generica de problema tecnico - NUNCA expor a palavra
+        # "bomba"/o conceito do kill-switch pro usuario final, so pro
+        # desenvolvedor (ver _bloquear_por_erro_conexao).
+        self._bomba_ligada = False
+        self._bomba_erro_conexao = False
+        self._bomba_thread = threading.Thread(target=self._verificar_bomba_thread, daemon=True)
+        self._bomba_thread.start()
+
+    def _checar_bomba_agora(self):
+        """
+        Consulta o Drive (credencial dedicada da licenca) NA HORA - usada
+        tanto pela thread de abertura (__init__) quanto por
+        executar_pipeline() a CADA clique em "Iniciar"/"Iniciar novamente"
+        (pedido explicito do usuario 2026-08-12: o escritorio pode nunca
+        fechar o programa depois de aberto, entao o resultado da checagem
+        de abertura fica desatualizado pra sempre - so confiar nela travava
+        um caso real onde o usuario criou 'bomba ligada.txt' DEPOIS do
+        programa ja estar aberto e o app ignorou, porque so tinha checado
+        uma vez, na inicializacao).
+
+        Levanta a excecao pra quem chama decidir o que fazer (fail-closed -
+        ver __init__).
+        """
+        servico = drive_client.obter_servico_licenca()
+        return drive_client.verificar_bomba_ligada(servico, NOME_PROJETO)
+
+    def _verificar_bomba_thread(self):
+        """Roda em background (ver __init__): checagem da bomba so na abertura do programa - qualquer falha bloqueia (fail-closed, ver comentario acima). executar_pipeline faz a SUA PROPRIA checagem fresca a cada clique, nunca reaproveita so este resultado."""
+        try:
+            self._bomba_ligada = self._checar_bomba_agora()
+        except Exception:
+            traceback.print_exc()
+            self._bomba_erro_conexao = True
+            self.after(0, self._bloquear_por_erro_conexao)
+            return
+        if self._bomba_ligada:
+            self.after(0, self._bloquear_por_bomba)
+
+    def _bloquear_por_bomba(self):
+        """
+        UNICO lugar que desabilita o Iniciar/mostra a messagebox por bomba
+        ligada - chamado da UI thread (self.after). Texto pro usuario final
+        e SEMPRE so "falta de pagamento" - nunca menciona bomba, Google
+        Drive, RoboPeticoes ou qualquer detalhe de como a checagem funciona
+        (pedido explicito do usuario 2026-08-12: o cliente nao pode saber
+        onde/como o kill-switch e verificado).
+        """
+        self.btn_iniciar.configure(state="disabled")
+        messagebox.showerror("Aviso", "Programa desabilitado por falta de pagamento.")
+
+    def _bloquear_por_erro_conexao(self):
+        """
+        UNICO lugar que desabilita o Iniciar/mostra a messagebox quando a
+        checagem da bomba falhou (sem Drive, sem internet, token invalido
+        etc.) - texto GENERICO de proposito, nunca menciona bomba/kill-switch
+        pro usuario final (pedido do usuario 2026-08-12).
+        """
+        self.btn_iniciar.configure(state="disabled")
+        messagebox.showerror(
+            "Problema Técnico",
+            "Problemas técnicos precisam ser resolvidos primeiro.\nContate o desenvolvedor.",
+        )
+
     def setup_ui(self):
-        # DIV 1 - cabecalho, largura toda, "VITORBOT" centralizado.
-        header = ctk.CTkFrame(self, height=60, corner_radius=0, fg_color=BG_CARD)
+        # DIV 1 - cabecalho, largura toda, "VITORBOT" centralizado + botao
+        # de alternar Tema Claro/Escuro na borda direita (ver _alternar_tema).
+        header = ctk.CTkFrame(self, height=60, corner_radius=0, fg_color=BG_MAIN)
         header.pack(side="top", fill="x")
         header.pack_propagate(False)
-        ctk.CTkLabel(
+
+        self.btn_tema = ctk.CTkButton(
+            header,
+            text="☀️ Tema Claro",
+            width=150,
+            height=32,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=COLOR_HOVER,
+            hover_color=BG_CARD,
+            text_color=TEXT_PRIMARY,
+            command=self._alternar_tema,
+        )
+        self.btn_tema.pack(side="right", padx=20)
+
+        lbl_titulo = ctk.CTkLabel(
             header,
             text="VITORBOT",
             font=ctk.CTkFont(family="Roboto", size=22, weight="bold"),
             text_color=TEXT_PRIMARY,
-        ).pack(expand=True)
+            cursor="hand2",
+        )
+        lbl_titulo.pack(expand=True)
+        # Clicar no titulo do cabecalho volta pra tela inicial (imagem) -
+        # pedido explicito do usuario 2026-08-12, mesmo padrao de troca de
+        # painel usado em abrir_configuracoes/_salvar_configuracoes/
+        # iniciar_automacao (ver voltar_tela_inicial).
+        lbl_titulo.bind("<Button-1>", self.voltar_tela_inicial)
         ctk.CTkFrame(self, height=2, fg_color=COLOR_ACCENT, corner_radius=0).pack(side="top", fill="x")
 
         corpo = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
         corpo.pack(side="top", fill="both", expand=True)
 
         # DIV 2 - painel lateral esquerdo, com os botoes de acao.
-        sidebar = ctk.CTkFrame(corpo, width=200, corner_radius=0, fg_color=BG_CARD)
+        sidebar = ctk.CTkFrame(corpo, width=200, corner_radius=0, fg_color=BG_MAIN)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
 
@@ -180,6 +303,54 @@ class AutomacaoDriveApp(ctk.CTk):
         self.painel_config.pack_forget()
         self.painel_imagem.pack(fill="both", expand=True)
 
+    def _alternar_tema(self):
+        """
+        Unico command do btn_tema - troca ctk.set_appearance_mode(), que
+        atualiza sozinho TODOS os widgets ctk.CTk* ja construidos (toda
+        cor definida como tupla (claro, escuro) na paleta acima). Os 4
+        widgets tk/ttk puros (log_text, listbox_ordem_config, as 2
+        Treeview) nao seguem esse mecanismo automatico - ver
+        _aplicar_tema_tk_ttk.
+        """
+        vai_pro_claro = ctk.get_appearance_mode() == "Dark"
+        ctk.set_appearance_mode("Light" if vai_pro_claro else "Dark")
+        self._aplicar_tema_tk_ttk()
+        self.btn_tema.configure(text="🌙 Tema Escuro" if vai_pro_claro else "☀️ Tema Claro")
+
+    def _aplicar_tema_tk_ttk(self):
+        """Reconfigura os 4 widgets tk/ttk puros (Memo, Listbox de ordem, Treeview de fila e de Configurações) pro modo de aparência atual."""
+        cor_card = _cor_no_modo(BG_CARD)
+        cor_texto = _cor_no_modo(TEXT_PRIMARY)
+        cor_cabecalho = _cor_no_modo(COLOR_BLUE_DARK)
+        cor_borda = _cor_no_modo(COLOR_BORDER)
+
+        self.log_text.configure(bg=cor_card, fg=cor_texto, insertbackground=cor_texto)
+        self.log_text.tag_config("INFO", foreground=cor_texto)
+        self.listbox_ordem_config.configure(bg=cor_card, fg=cor_texto, highlightbackground=cor_borda)
+
+        style = ttk.Style()
+        for nome_estilo in ("VitorBot.Treeview", "Config.Treeview"):
+            style.configure(nome_estilo, background=cor_card, foreground=cor_texto, fieldbackground=cor_card)
+            style.configure(f"{nome_estilo}.Heading", background=cor_cabecalho, foreground=cor_texto)
+
+        self.tree_fila.tag_configure("branco", background=cor_card, foreground=cor_texto)
+        self.tree_fila.tag_configure("inconsistencia", background=cor_card, foreground="#F87171")
+        self.tree_fila.tag_configure("concluido", background=cor_card, foreground="#4ADE80")
+
+    def voltar_tela_inicial(self, event=None):
+        """
+        Volta a DIV central pra tela da imagem inicial - chamado ao clicar
+        no titulo do cabecalho (ver bind do lbl_titulo em setup_ui). Mesmo
+        padrao de troca de painel usado em abrir_configuracoes/
+        _salvar_configuracoes/iniciar_automacao: esconde os outros 2
+        paineis (Memo, Configuracoes) e mostra o da imagem. Nao interrompe
+        a automacao se estiver rodando em background - so troca o que
+        aparece na tela.
+        """
+        self.painel_memo.pack_forget()
+        self.painel_config.pack_forget()
+        self.painel_imagem.pack(fill="both", expand=True)
+
     def _setup_painel_imagem(self):
         self.painel_imagem = ctk.CTkFrame(self.area_central, fg_color="transparent")
 
@@ -230,9 +401,9 @@ class AutomacaoDriveApp(ctk.CTk):
 
         self.log_text = tk.Text(
             log_container,
-            bg=BG_MAIN,
-            fg=TEXT_PRIMARY,
-            insertbackground=TEXT_PRIMARY,
+            bg=_cor_no_modo(BG_CARD),
+            fg=_cor_no_modo(TEXT_PRIMARY),
+            insertbackground=_cor_no_modo(TEXT_PRIMARY),
             font=("Consolas", 11),
             bd=0,
             highlightthickness=0,
@@ -243,7 +414,7 @@ class AutomacaoDriveApp(ctk.CTk):
         scrollbar.pack(side="right", fill="y", padx=(0, 5), pady=5)
         self.log_text.pack(side="left", fill="both", expand=True, padx=10, pady=5)
 
-        self.log_text.tag_config("INFO", foreground=TEXT_PRIMARY)
+        self.log_text.tag_config("INFO", foreground=_cor_no_modo(TEXT_PRIMARY))
         self.log_text.tag_config("SUCCESS", foreground="#4ADE80", font=("Consolas", 11, "bold"))
         self.log_text.tag_config("EMPHASIS", foreground="#5EEAD4", font=("Consolas", 12, "bold"))
         self.log_text.tag_config("STEP", foreground="#38BDF8", font=("Consolas", 11, "bold"))
@@ -266,17 +437,17 @@ class AutomacaoDriveApp(ctk.CTk):
         style.theme_use("clam")
         style.configure(
             "VitorBot.Treeview",
-            background=BG_MAIN,
-            foreground=TEXT_PRIMARY,
-            fieldbackground=BG_MAIN,
+            background=_cor_no_modo(BG_CARD),
+            foreground=_cor_no_modo(TEXT_PRIMARY),
+            fieldbackground=_cor_no_modo(BG_CARD),
             rowheight=26,
             font=("Consolas", 10),
             borderwidth=0,
         )
         style.configure(
             "VitorBot.Treeview.Heading",
-            background=COLOR_BLUE_DARK,
-            foreground=TEXT_PRIMARY,
+            background=_cor_no_modo(COLOR_BLUE_DARK),
+            foreground=_cor_no_modo(TEXT_PRIMARY),
             font=("Consolas", 10, "bold"),
         )
         style.map("VitorBot.Treeview", background=[("selected", COLOR_ACCENT)], foreground=[("selected", "#ffffff")])
@@ -312,15 +483,15 @@ class AutomacaoDriveApp(ctk.CTk):
         self.tree_fila.column("estado", width=80, anchor="center")
         self.tree_fila.column("site", width=140, anchor="w")
 
-        self.tree_fila.tag_configure("branco", background=BG_MAIN, foreground=TEXT_PRIMARY)
+        self.tree_fila.tag_configure("branco", background=_cor_no_modo(BG_CARD), foreground=_cor_no_modo(TEXT_PRIMARY))
         self.tree_fila.tag_configure("foco", background="#ffd60a", foreground="#000000")
         # Linha de cliente com inconsistencia no PDF ([CONFERIR]) - so a
-        # FONTE fica vermelha, o fundo continua o padrao (BG_MAIN).
-        self.tree_fila.tag_configure("inconsistencia", background=BG_MAIN, foreground="#F87171")
+        # FONTE fica vermelha, o fundo continua o padrao (BG_CARD).
+        self.tree_fila.tag_configure("inconsistencia", background=_cor_no_modo(BG_CARD), foreground="#F87171")
         # Linha de cliente com processo REALMENTE distribuido/protocolado
         # (ver marcar_cliente_concluido) - so a FONTE fica verde, mesmo
-        # padrao da "inconsistencia" (fundo continua BG_MAIN).
-        self.tree_fila.tag_configure("concluido", background=BG_MAIN, foreground="#4ADE80")
+        # padrao da "inconsistencia" (fundo continua BG_CARD).
+        self.tree_fila.tag_configure("concluido", background=_cor_no_modo(BG_CARD), foreground="#4ADE80")
 
         scrollbar_fila = ctk.CTkScrollbar(self.painel_fila, command=self.tree_fila.yview)
         self.tree_fila.configure(yscrollcommand=scrollbar_fila.set)
@@ -686,10 +857,13 @@ class AutomacaoDriveApp(ctk.CTk):
         style = ttk.Style()
         style.theme_use("clam")
         style.configure(
-            "Config.Treeview", background=BG_MAIN, foreground=TEXT_PRIMARY, fieldbackground=BG_MAIN,
-            rowheight=26, font=("Consolas", 10), borderwidth=0,
+            "Config.Treeview", background=_cor_no_modo(BG_CARD), foreground=_cor_no_modo(TEXT_PRIMARY),
+            fieldbackground=_cor_no_modo(BG_CARD), rowheight=26, font=("Consolas", 10), borderwidth=0,
         )
-        style.configure("Config.Treeview.Heading", background=COLOR_BLUE_DARK, foreground=TEXT_PRIMARY, font=("Consolas", 10, "bold"))
+        style.configure(
+            "Config.Treeview.Heading", background=_cor_no_modo(COLOR_BLUE_DARK),
+            foreground=_cor_no_modo(TEXT_PRIMARY), font=("Consolas", 10, "bold"),
+        )
         style.map("Config.Treeview", background=[("selected", COLOR_ACCENT)], foreground=[("selected", "#ffffff")])
 
         frame_tree = ctk.CTkFrame(card_sites, fg_color="transparent")
@@ -741,8 +915,9 @@ class AutomacaoDriveApp(ctk.CTk):
 
         self.listbox_ordem_config = tk.Listbox(
             frame_lista, height=len(configuracoes.SISTEMAS_ORDENAVEIS), width=22,
-            bg=BG_MAIN, fg=TEXT_PRIMARY, selectbackground=COLOR_ACCENT, selectforeground="#ffffff",
-            font=("Consolas", 11), bd=0, highlightthickness=1, highlightbackground=COLOR_BORDER,
+            bg=_cor_no_modo(BG_CARD), fg=_cor_no_modo(TEXT_PRIMARY),
+            selectbackground=COLOR_ACCENT, selectforeground="#ffffff",
+            font=("Consolas", 11), bd=0, highlightthickness=1, highlightbackground=_cor_no_modo(COLOR_BORDER),
             exportselection=False,
         )
         self.listbox_ordem_config.pack(side="left")
@@ -964,6 +1139,37 @@ class AutomacaoDriveApp(ctk.CTk):
     def executar_pipeline(self):
         sucesso = True
         self.after(0, lambda: self.lbl_status.configure(text="Status: Executando...", text_color="#4ADE80"))
+
+        # Checagem da bomba SEMPRE FRESCA neste clique - nunca reaproveita
+        # so o resultado da checagem de abertura (__init__), porque o
+        # programa pode ficar aberto por dias e o arquivo "bomba ligada.txt"
+        # pode ser criado no Drive DEPOIS da abertura (pedido explicito do
+        # usuario 2026-08-12, caso real: criou o arquivo com o programa ja
+        # aberto, clicou 'Iniciar' e o app ignorou porque so tinha checado
+        # uma vez). A tela ja mostra o Memo/"INICIANDO..." normalmente (ver
+        # iniciar_automacao) enquanto essa checagem roda em background - so
+        # segue pra pipeline.main() de verdade depois dela confirmar OK.
+        try:
+            bomba_ligada = self._checar_bomba_agora()
+        except Exception:
+            traceback.print_exc()
+            self.log("Nao foi possivel confirmar a liberacao do sistema - execucao bloqueada.", "ERROR")
+            self._bomba_erro_conexao = True
+            self.after(0, self._bloquear_por_erro_conexao)
+            self.after(0, lambda: self.finalizar(False, bloquear_iniciar=True))
+            return
+
+        self._bomba_ligada = bomba_ligada
+        if bomba_ligada:
+            # Log do Memo (visivel pro cliente que roda o programa) SEMPRE
+            # generico - "bomba"/Drive/RoboPeticoes/NOME_PROJETO sao termos
+            # de uso interno, nunca podem aparecer pro usuario final (pedido
+            # explicito do usuario 2026-08-12).
+            self.log("Programa desabilitado por falta de pagamento.", "ERROR")
+            self.after(0, self._bloquear_por_bomba)
+            self.after(0, lambda: self.finalizar(False, bloquear_iniciar=True))
+            return
+
         try:
             pipeline.main()
         except Exception:
@@ -972,7 +1178,7 @@ class AutomacaoDriveApp(ctk.CTk):
         finally:
             self.after(0, lambda: self.finalizar(sucesso))
 
-    def finalizar(self, sucesso):
+    def finalizar(self, sucesso, bloquear_iniciar=False):
         self._pipeline_rodando = False
         # Garante estado liberado pro proximo "Iniciar" - nunca deixa uma
         # pausa de uma execucao anterior vazando pra proxima.
@@ -982,10 +1188,19 @@ class AutomacaoDriveApp(ctk.CTk):
             text_color="#4ADE80" if sucesso else "#F87171",
         )
         self.salvar_log_txt()
-        # NUNCA fecha sozinha (nem em sucesso, nem em erro) - so o usuario
-        # fecha manualmente (botao "Sair" ou X). Reabilita "Iniciar" pra
-        # rodar de novo.
-        self.btn_iniciar.configure(state="normal", text="Iniciar novamente")
+        if bloquear_iniciar:
+            # Bomba ligada OU erro de conexao (pegos na corrida entre o
+            # clique e a thread do Drive, ver executar_pipeline) - so
+            # garante o botao desabilitado; a messagebox certa (bomba ou
+            # problema tecnico) ja foi disparada pela propria thread
+            # (_bloquear_por_bomba/_bloquear_por_erro_conexao). NAO reabilita
+            # "Iniciar" nesse caso.
+            self.btn_iniciar.configure(state="disabled", text="Iniciar")
+        else:
+            # NUNCA fecha sozinha (nem em sucesso, nem em erro) - so o
+            # usuario fecha manualmente (botao "Sair" ou X). Reabilita
+            # "Iniciar" pra rodar de novo.
+            self.btn_iniciar.configure(state="normal", text="Iniciar novamente")
 
     def salvar_log_txt(self):
         with open(LOG_FILE, "w", encoding="utf-8") as f:

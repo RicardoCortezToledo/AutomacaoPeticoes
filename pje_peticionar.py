@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from urllib.parse import parse_qs, urlparse
@@ -752,6 +753,11 @@ def _selecionar_select_css_resiliente(
 
 _CACHE_COMARCAS_PJE = {}
 
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
+
 
 def _carregar_comarcas_pje(uf):
     """
@@ -771,7 +777,7 @@ def _carregar_comarcas_pje(uf):
     """
     uf = (uf or "").strip().upper()
     if uf not in _CACHE_COMARCAS_PJE:
-        caminho = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comarcas_pje", f"{uf}.json")
+        caminho = os.path.join(BASE_DIR, "comarcas_pje", f"{uf}.json")
         if os.path.exists(caminho):
             with open(caminho, "r", encoding="utf-8") as f:
                 dados = json.load(f)
@@ -809,7 +815,7 @@ def _validar_forum_justica_comum_tjma(jurisdicao):
     return jurisdicao
 
 
-def preencher_dados_iniciais(driver, materia_texto, jurisdicao_texto, classe_texto, uf=None, log=print, timeout=20):
+def preencher_dados_iniciais(driver, materia_texto, jurisdicao_texto, classe_texto, uf=None, cep=None, log=print, timeout=20):
     """
     Preenche a cascata Materia -> Jurisdicao -> Classe judicial da aba
     "DADOS INICIAIS" e clica em "Incluir", criando o processo (a URL muda
@@ -829,6 +835,19 @@ def preencher_dados_iniciais(driver, materia_texto, jurisdicao_texto, classe_tex
     _carregar_comarcas_pje) pela comarca oficial que atende aquele
     municipio e tenta de novo com esse nome - nunca inventa, so usa dado
     de fonte oficial ja pesquisado.
+
+    'cep', se fornecido, habilita um 3o fallback (mesmo padrao usado em
+    eproc_peticionar.preencher_etapa1 e
+    projudi_go_peticionar.selecionar_comarca_projudi_go - pedido do
+    usuario 2026-08-12 apos falha real no PJe-TJPE, cliente de
+    'Dormentes'/PE): resolve o MUNICIPIO OFICIAL do CEP via ViaCEP
+    (extrair_endereco.resolver_municipio_por_cep) e tenta de novo tanto o
+    nome oficial cru (cobre minuta com nome mal escrito/informal) quanto,
+    se ainda nao bater, o mapa comarcas_pje/<UF>.json PARA ESSE nome
+    oficial (cobre municipio pequeno sem comarca propria cujo nome na
+    minuta nao e identico ao nome oficial do IBGE que o mapa usa como
+    chave). So entra em acao se as tentativas com jurisdicao_texto cru
+    (com ou sem o mapa oficial) ja tiverem falhado.
 
     Levanta RuntimeError com mensagem clara se nada bater - nunca segue
     com um valor errado/adivinhado.
@@ -864,13 +883,36 @@ def preencher_dados_iniciais(driver, materia_texto, jurisdicao_texto, classe_tex
         if not _selecionar_select_css_resiliente(
             driver, "select[id$=':jurisdicaoCombo']", jurisdicao_texto, log, "Jurisdicao", timeout
         ):
+            jurisdicao_usada = None
             if jurisdicao_oficial and jurisdicao_oficial != jurisdicao_texto and _selecionar_select_css_resiliente(
                 driver, "select[id$=':jurisdicaoCombo']", jurisdicao_oficial, log, "Jurisdicao", timeout
             ):
                 jurisdicao_usada = jurisdicao_oficial
                 log(f"  OK: '{jurisdicao_texto}' nao tem comarca propria - usada a comarca oficial "
                     f"'{jurisdicao_oficial}' (comarcas_pje/{uf_norm}.json).")
-            else:
+
+            # 3o fallback (ver docstring): municipio oficial do CEP via
+            # ViaCEP - so tenta se ainda nao achou nada acima.
+            if not jurisdicao_usada and cep:
+                municipio_cep = extrair_endereco.resolver_municipio_por_cep(cep, log=log)
+                if municipio_cep and verificar_minuta._sem_acento(municipio_cep).upper() != verificar_minuta._sem_acento(jurisdicao_texto).upper():
+                    if _selecionar_select_css_resiliente(
+                        driver, "select[id$=':jurisdicaoCombo']", municipio_cep, log, "Jurisdicao", timeout
+                    ):
+                        jurisdicao_usada = municipio_cep
+                        log(f"  OK: Jurisdicao casada pelo municipio oficial do CEP {cep} (ViaCEP): "
+                            f"'{municipio_cep}' (minuta descrevia a cidade como '{jurisdicao_texto}').")
+                    else:
+                        jurisdicao_oficial_cep = _jurisdicao_oficial_por_municipio(uf_norm, municipio_cep)
+                        if jurisdicao_oficial_cep and _selecionar_select_css_resiliente(
+                            driver, "select[id$=':jurisdicaoCombo']", jurisdicao_oficial_cep, log, "Jurisdicao", timeout
+                        ):
+                            jurisdicao_usada = jurisdicao_oficial_cep
+                            log(f"  OK: municipio oficial do CEP {cep} ('{municipio_cep}') nao tem comarca "
+                                f"propria - usada a comarca oficial '{jurisdicao_oficial_cep}' "
+                                f"(comarcas_pje/{uf_norm}.json).")
+
+            if not jurisdicao_usada:
                 raise RuntimeError(f"PAROU: nao consegui selecionar Jurisdicao '{jurisdicao_texto}' - preencher manualmente.")
         else:
             log(f"  OK: Jurisdicao = '{jurisdicao_usada}'.")
@@ -1344,19 +1386,39 @@ def adicionar_endereco_por_cep(driver, cep, numero, bairro=None, logradouro=None
 
     # O clique na seta dispara AJAX e os campos aparecem antes de ficarem
     # realmente interagiveis (TJPA: ElementNotInteractableException ao
-    # digitar imediatamente). Relocaliza e espera habilitacao real.
+    # digitar imediatamente). Relocaliza e espera existir no DOM primeiro
+    # (presence, nao clickable - ver bug abaixo) antes de decidir se
+    # precisa digitar algo.
+    #
+    # BUG REAL confirmado ao vivo 2026-08-14 (PJe-TJDFT, cliente Adriano
+    # Farias Souza Cavalcante): quando a sugestao do CEP preenche
+    # Bairro/Logradouro sozinha, esse tribunal deixa os 2 campos
+    # "disabled" (confirmado via inspecao direta do DOM). Um campo
+    # disabled NUNCA fica "clickable" pro Selenium - esperar
+    # element_to_be_clickable aqui incondicionalmente travava os 15s
+    # inteiros ate estourar TimeoutException (sem mensagem nenhuma - daí
+    # o "Message: " vazio no log/MessageBox, nada a ver com o bug do
+    # botao Vincular corrigido antes). Agora so espera "clickable" se o
+    # campo realmente estiver vazio (precisa digitar) - se ja veio
+    # preenchido (mesmo disabled), pula direto.
     campo_bairro = WebDriverWait(driver, timeout).until(
-        EC.element_to_be_clickable((By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeBairro']"))
+        EC.presence_of_element_located((By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeBairro']"))
     )
     if not campo_bairro.get_attribute("value") and bairro:
+        campo_bairro = WebDriverWait(driver, timeout).until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeBairro']"))
+        )
         campo_bairro.send_keys(bairro)
         log(f"  AVISO: CEP {cep_usado} nao trouxe Bairro (comum em CEP generico de cidade pequena) - "
             f"preenchido manualmente com '{bairro}' (extraido da minuta).")
 
     campo_logradouro = WebDriverWait(driver, timeout).until(
-        EC.element_to_be_clickable((By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeLogradouro']"))
+        EC.presence_of_element_located((By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeLogradouro']"))
     )
     if not campo_logradouro.get_attribute("value") and logradouro:
+        campo_logradouro = WebDriverWait(driver, timeout).until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, "input[id$=':cadastroPartePessoaEndereconomeLogradouro']"))
+        )
         campo_logradouro.send_keys(logradouro)
         log(f"  AVISO: CEP {cep_usado} nao trouxe Logradouro - preenchido manualmente com "
             f"'{logradouro}' (extraido da minuta).")
@@ -2375,6 +2437,50 @@ _RE_CONFIRMACAO_PROTOCOLO_PJE = re.compile(
     re.IGNORECASE,
 )
 
+# Fallback pros campos estruturados "Número Processo"/"Órgão Julgador" da
+# propria tela de confirmacao (rotulo numa linha, valor na linha seguinte -
+# formato visto em todos os tribunais ja confirmados ao vivo: TJBA, TJCE,
+# TJDFT). BUG REAL confirmado ao vivo 2026-08-14 (PJe-TJDFT, cliente
+# Adriano Farias Souza Cavalcante): esse tribunal, quando o processo cai no
+# plantao judiciario (fora do horario normal), usa a frase "Processo
+# protocolizado com o número X e encaminhado ao plantão judiciário." - SEM
+# "para o órgão" nenhum, entao _RE_CONFIRMACAO_PROTOCOLO_PJE nunca bate e o
+# orgao nem aparece nessa frase. So exige o numero aqui - o orgao,
+# nesse caso, vem do campo estruturado "Órgão Julgador" (pode legitimamente
+# nao vir preenchido ainda em processos de plantao recem-protocolados, por
+# isso e OPCIONAL - "orgao": None e um resultado valido, nunca inventado).
+_RE_PROTOCOLIZADO_PLANTAO_PJE = re.compile(
+    r"protocoliz[ao]do\s+com\s+o\s+n[uú]mero\s+(\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4})",
+    re.IGNORECASE,
+)
+_RE_NUMERO_PROCESSO_LABEL_PJE = re.compile(
+    r"N[uú]mero\s+Processo\s*\n\s*(\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4})", re.IGNORECASE
+)
+_RE_ORGAO_JULGADOR_LABEL_PJE = re.compile(
+    r"[OÓ]rg[ãa]o\s+Julgador\s*\n\s*(.+)", re.IGNORECASE
+)
+
+
+def _extrair_confirmacao_protocolo_pje(texto):
+    """
+    Extrai {'numero_processo', 'orgao'} de uma tela de confirmacao de
+    protocolo do PJe, tentando nessa ordem: 1) frase "distribuído ... para
+    o órgão X." (formato mais comum, ja confirmado em varios tribunais);
+    2) frase "protocolizado ... encaminhado ao plantão judiciário" (sem
+    orgao na frase) + campo estruturado "Órgão Julgador" da mesma tela, se
+    presente. Retorna None se nao achar nem numero nenhum (nunca inventa).
+    """
+    m = _RE_CONFIRMACAO_PROTOCOLO_PJE.search(texto)
+    if m:
+        return {"numero_processo": m.group(1), "orgao": re.sub(r"\s+", " ", m.group(2)).strip()}
+
+    m = _RE_PROTOCOLIZADO_PLANTAO_PJE.search(texto) or _RE_NUMERO_PROCESSO_LABEL_PJE.search(texto)
+    if not m:
+        return None
+    m_orgao = _RE_ORGAO_JULGADOR_LABEL_PJE.search(texto)
+    orgao = re.sub(r"\s+", " ", m_orgao.group(1)).strip() if m_orgao else None
+    return {"numero_processo": m.group(1), "orgao": orgao}
+
 
 def documentos_ja_assinados(driver):
     """
@@ -2399,17 +2505,29 @@ def documentos_ja_assinados(driver):
     return "ASSINADO" in texto and "SUCESSO" in texto
 
 
-def aguardar_documentos_assinados(driver, log=print, timeout=180):
+def aguardar_documentos_assinados(driver, log=print, timeout=600):
     """
     Espera ate 'timeout' segundos a confirmacao de assinatura aparecer
     (ver documentos_ja_assinados) depois de assinar_documentos ja ter
     clicado em ASSINAR DOCUMENTO(S). A assinatura depende do PIN ser
     digitado manualmente pelo usuario na janela nativa do PJe Office
     (ainda sem preenchimento automatico - ver docstring de
-    assinar_documentos), entao o timeout default e generoso. Retorna
-    True/False, NUNCA levanta excecao - quem chama decide o que fazer se
-    estourar (ex.: bloquear com a MessageBox de decisao em vez de seguir
-    sozinho pro protocolo).
+    assinar_documentos), entao o timeout default e generoso.
+
+    180s (valor original) se mostrou curto demais ao vivo em 2026-08-12
+    (cliente Valter de Macedo Ribeiro, PJe-TJPE): o PIN do advogado as
+    vezes precisa ser obtido por telefone antes de digitar, o que sozinho
+    ja pode passar de 3 minutos. Subido pra 600s (10min) - se documentos_
+    ja_assinados ja detectar sucesso antes disso o retorno e imediato
+    (nao espera o timeout inteiro), entao um valor maior aqui nao atrasa
+    o caso comum, so da mais folga pro caso raro.
+
+    Retorna True/False, NUNCA levanta excecao - quem chama decide o que
+    fazer se estourar (ex.: bloquear com a MessageBox de decisao em vez
+    de seguir sozinho pro protocolo, que ja e resolvida no proximo
+    'Tentar Novamente': etapa=='documentos' detecta que a assinatura ja
+    aconteceu e avanca direto pra PROTOCOLAR INICIAL sem reclassificar
+    nada).
     """
     try:
         WebDriverWait(driver, timeout).until(lambda d: documentos_ja_assinados(d))
@@ -2428,7 +2546,8 @@ def protocolar_e_confirmar(driver, log=print, timeout_protocolo=90):
     o conflito de competência escolhendo SEMPRE 'Cível' quando o combo
     aparecer (decisão de negócio confirmada pelo usuário 2026-08-07 -
     mesma regra do eproc: nunca Juizado Especial/vara especializada) e
-    clica no botão 'PROTOCOLAR' (id='formBotoesAcao:btnProtocolar') -
+    clica no botão 'PROTOCOLAR' (id normalmente 'formBotoesAcao:btnProtocolar',
+    mas ver IDS_BTN_PROTOCOLAR pra variantes por tribunal) -
     AÇÃO IRREVERSÍVEL, distribui o processo de verdade no tribunal.
 
     Confirmado ao vivo em 2026-08-07 (cliente Ramilton Martins Baião,
@@ -2448,13 +2567,21 @@ def protocolar_e_confirmar(driver, log=print, timeout_protocolo=90):
     Retorna dict {'numero_processo', 'orgao', 'texto'}.
     """
     texto_atual = driver.find_element(By.TAG_NAME, "body").text or ""
-    m = _RE_CONFIRMACAO_PROTOCOLO_PJE.search(texto_atual)
-    if m:
-        numero_processo, orgao = m.group(1), re.sub(r"\s+", " ", m.group(2)).strip()
-        log(f"  OK: tela ja mostrava o protocolo confirmado (retomada) - numero {numero_processo}.")
-        return {"numero_processo": numero_processo, "orgao": orgao, "texto": texto_atual}
+    confirmacao = _extrair_confirmacao_protocolo_pje(texto_atual)
+    if confirmacao:
+        log(f"  OK: tela ja mostrava o protocolo confirmado (retomada) - numero {confirmacao['numero_processo']}.")
+        return {**confirmacao, "texto": texto_atual}
 
-    botoes = driver.find_elements(By.ID, "formBotoesAcao:btnProtocolar")
+    # BUG REAL confirmado ao vivo 2026-08-14 (PJe-TJDFT, cliente Adriano
+    # Farias Souza Cavalcante): o id do botao NAO e sempre
+    # 'formBotoesAcao:btnProtocolar' - no TJDFT e
+    # 'formBotoesAcao:btnProtocolarPlantao' (mesmo com o processo NAO
+    # sendo de plantao - so a convencao de nome do botao nesse tribunal).
+    # Tenta os 2 ids conhecidos em vez de um so fixo.
+    seletor_btn_protocolar = (
+        "#formBotoesAcao\\:btnProtocolar, #formBotoesAcao\\:btnProtocolarPlantao"
+    )
+    botoes = driver.find_elements(By.CSS_SELECTOR, seletor_btn_protocolar)
     if not botoes:
         raise RuntimeError(
             "PAROU: aba 'Protocolar Inicial' sem o botao PROTOCOLAR e sem confirmacao de protocolo "
@@ -2469,7 +2596,7 @@ def protocolar_e_confirmar(driver, log=print, timeout_protocolo=90):
 
     handles_antes = set(driver.window_handles)
     log("  Clicando em PROTOCOLAR - PETICAO SENDO PROTOCOLADA (acao irreversivel)...")
-    driver.find_elements(By.ID, "formBotoesAcao:btnProtocolar")[0].click()
+    driver.find_elements(By.CSS_SELECTOR, seletor_btn_protocolar)[0].click()
 
     def _confirmacao_em_alguma_aba(d):
         candidatos = list(set(d.window_handles) - handles_antes) + [d.current_window_handle]
@@ -2479,19 +2606,17 @@ def protocolar_e_confirmar(driver, log=print, timeout_protocolo=90):
                 texto = d.find_element(By.TAG_NAME, "body").text or ""
             except Exception:
                 continue
-            achou = _RE_CONFIRMACAO_PROTOCOLO_PJE.search(texto)
+            achou = _extrair_confirmacao_protocolo_pje(texto)
             if achou:
-                return handle, texto
+                return handle, texto, achou
         return False
 
     resultado = WebDriverWait(driver, timeout_protocolo).until(_confirmacao_em_alguma_aba)
-    handle_confirmado, texto_confirmacao = resultado
+    handle_confirmado, texto_confirmacao, confirmacao = resultado
     driver.switch_to.window(handle_confirmado)
 
-    m = _RE_CONFIRMACAO_PROTOCOLO_PJE.search(texto_confirmacao)
-    numero_processo, orgao = m.group(1), re.sub(r"\s+", " ", m.group(2)).strip()
-    log(f"  PROTOCOLO CONFIRMADO. Numero: {numero_processo}. Orgao: {orgao}.")
-    return {"numero_processo": numero_processo, "orgao": orgao, "texto": texto_confirmacao}
+    log(f"  PROTOCOLO CONFIRMADO. Numero: {confirmacao['numero_processo']}. Orgao: {confirmacao['orgao']}.")
+    return {**confirmacao, "texto": texto_confirmacao}
 
 
 def notificar_protocolo_via_whatsapp(driver, dados, numero_processo, orgao, log=print):
@@ -2559,6 +2684,17 @@ def finalizar_cadastro_parte(driver, log=print, timeout=15):
     naquele instante exato). Espera a mascara generica de modal do
     RichFaces ('.rich-mpnl-mask-div') sumir de vista antes de clicar, e
     usa clique via JS (nao depende de coordenadas de tela).
+
+    BUG REAL confirmado ao vivo 2x (2026-08-13, PJe-TJCE, cliente Carlos
+    Henrique Alves Araújo; 2026-08-14, PJe-TJDFT, cliente Adriano Farias
+    Souza Cavalcante): "no such element" bem neste botao, sempre logo
+    apos adicionar_endereco_por_cep - o AJAX do "INCLUIR" do endereco
+    ainda estava re-renderizando o modal inteiro (mesma familia de
+    corrida ja documentada pra CNPJ/Nome em adicionar_reu_pessoa_juridica)
+    e o find_element direto (sem esperar nada) batia nele nesse instante
+    exato, antes do botao voltar a existir no DOM. Trocado por
+    WebDriverWait real (presence_of_element_located) em vez de
+    find_element cego.
     """
     try:
         WebDriverWait(driver, timeout).until_not(
@@ -2566,7 +2702,9 @@ def finalizar_cadastro_parte(driver, log=print, timeout=15):
         )
     except Exception:
         pass  # sem mascara visivel (ou o seletor nao bateu) - segue normal
-    botao = driver.find_element(By.ID, "formInserirParteProcesso:btnInserirParteProcesso")
+    botao = WebDriverWait(driver, timeout).until(
+        EC.presence_of_element_located((By.ID, "formInserirParteProcesso:btnInserirParteProcesso"))
+    )
     driver.execute_script("arguments[0].click();", botao)
     time.sleep(2)
     log("  OK: parte vinculada ao processo.")

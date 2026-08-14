@@ -12,6 +12,12 @@ import unicodedata
 import docx
 import requests
 
+BASE_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
+
+
 UFS_VALIDAS = {
     "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG", "MS",
     "MT", "PA", "PB", "PE", "PI", "PR", "RJ", "RN", "RO", "RR", "RS", "SC",
@@ -975,7 +981,7 @@ def processar_arquivo(caminho_docx, catalogo_tj=None):
 
 def carregar_catalogo_tj(caminho_json=None):
     if caminho_json is None:
-        caminho_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tj_catalog.json")
+        caminho_json = os.path.join(BASE_DIR, "tj_catalog.json")
     if not os.path.exists(caminho_json):
         return {}
     with open(caminho_json, "r", encoding="utf-8") as f:
@@ -992,7 +998,7 @@ def salvar_catalogo_tj(catalogo, caminho_json=None):
     reescrito pela propria aplicacao.
     """
     if caminho_json is None:
-        caminho_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tj_catalog.json")
+        caminho_json = os.path.join(BASE_DIR, "tj_catalog.json")
     with open(caminho_json, "w", encoding="utf-8") as f:
         json.dump(catalogo, f, ensure_ascii=False, indent=2)
 
