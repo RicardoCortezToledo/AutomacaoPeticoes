@@ -21,6 +21,7 @@ import unicodedata
 
 import configuracoes
 import controle_execucao
+import login_tribunal
 import telegram_alertas
 import verificar_minuta
 import whatsapp_client
@@ -67,6 +68,21 @@ CLASSIFICACAO_DOCUMENTOS_PROJUDI = [
 DESCRICAO_OUTROS_PROJUDI = [
     ("PRINTS DAS PLATAFORMAS", "Prints das Plataformas"),
 ]
+
+# Projudi-TJAM (diferente do TJPR, mapeado ao vivo em 2026-08-14): a barra de
+# menu superior (biblioteca DHTML "stm31.js") escreve os rotulos com &nbsp;
+# no lugar do espaco normal (ex.: "Ações&nbsp;1º&nbsp;Grau"), entao
+# normalize-space() do XPath (que so entende espaco/tab/quebra de linha ASCII,
+# NAO nbsp) nunca casava com o texto literal "Ações 1" usado nos XPaths
+# abaixo - o menu era encontrado por Python (.text normaliza nbsp sozinho),
+# mas nunca pelo XPath. `_xnorm` troca qualquer nbsp por espaco comum ANTES
+# do normalize-space, então funciona tanto no TJPR (sem nbsp) quanto no TJAM.
+_NBSP = " "
+
+
+def _xnorm(expressao="."):
+    return f"normalize-space(translate({expressao}, '{_NBSP}', ' '))"
+
 
 TENTATIVAS = 3
 # O Projudi faz varias navegacoes completas dentro do mesmo iframe. Em
@@ -262,6 +278,77 @@ def entrar_por_certificado_e_aguardar(driver, log=print, intervalo=4):
     return True
 
 
+def entrar_por_cpf_senha_e_aguardar(driver, login_cpf, senha, log=print, tentativas=TENTATIVAS):
+    """
+    Login direto por CPF/CNPJ+senha na pagina publica do Projudi.
+
+    Mapeado ao vivo no TJAM em 2026-08-14: diferente do TJPR/TJGO (onde o
+    advogado clica um card "Certificado Digital" e o resto acontece fora do
+    Selenium - ver entrar_por_certificado_e_aguardar), o TJAM aceita entrar
+    direto com login/senha no formulario publico (campos #login e #senha,
+    botao #btEntrar) - NAO exige nem oferece certificado digital pra
+    peticao inicial. Retry automatico (3x por padrao do projeto - ver
+    memoria 'Retry Minimo 3x'): a 1a tentativa automatizada travou ao vivo
+    com "Usuario ou senha invalidos!" mesmo com credenciais corretas
+    (confirmadas por reenvio manual do usuario logo em seguida) - suspeita
+    de deteccao de digitacao rapida demais pelo WAF do TJAM (script
+    "/TSPD/?type=18" presente na pagina, tipico de Imperva/Akamai
+    bot-detection); por isso digita char a char com pequena folga em vez de
+    send_keys de uma vez so.
+    """
+    if _autenticado(driver):
+        _log(log, "  OK: sessao do Projudi ja estava autenticada.")
+        return True
+
+    ultimo_erro = None
+    for tentativa in range(1, tentativas + 1):
+        try:
+            driver.switch_to.default_content()
+            campo_login = WebDriverWait(driver, TIMEOUT).until(
+                EC.presence_of_element_located((By.ID, "login"))
+            )
+            campo_senha = driver.find_element(By.ID, "senha")
+            campo_login.clear()
+            for ch in login_cpf:
+                campo_login.send_keys(ch)
+                time.sleep(0.05)
+            campo_senha.clear()
+            for ch in senha:
+                campo_senha.send_keys(ch)
+                time.sleep(0.05)
+            time.sleep(0.3)
+            driver.find_element(By.ID, "btEntrar").click()
+            WebDriverWait(driver, TIMEOUT).until(
+                lambda d: _autenticado(d) or "INVALID" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+                or "INVALIDOS" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+            )
+            if _autenticado(driver):
+                _log(log, f"  OK: login do Projudi (CPF/senha) autenticado na tentativa {tentativa}/{tentativas}.")
+                return True
+            _log(log, f"  AVISO: Projudi rejeitou login/senha (tentativa {tentativa}/{tentativas}); tentando de novo.", "WARNING")
+        except (TimeoutException, StaleElementReferenceException) as exc:
+            ultimo_erro = exc
+            _log(log, f"  AVISO: login do Projudi nao respondeu (tentativa {tentativa}/{tentativas}): {exc}", "WARNING")
+        driver.get(driver.current_url)
+        time.sleep(1)
+    raise ProjudiParou(
+        f"login por CPF/senha no Projudi falhou apos {tentativas} tentativas: {ultimo_erro or 'credenciais rejeitadas'}"
+    )
+
+
+def entrar_no_projudi(driver, uf, log=print):
+    """
+    Ponto unico de entrada pro login do Projudi: usa CPF/senha quando ha um
+    login cadastrado em credentials/logins_tribunais.json pra essa UF (ver
+    login_tribunal.obter_login), senao cai no fluxo padrao de certificado
+    digital (entrar_por_certificado_e_aguardar - TJPR, TJGO e demais).
+    """
+    login = login_tribunal.obter_login(uf, "Projudi") if uf else None
+    if login:
+        return entrar_por_cpf_senha_e_aguardar(driver, login["cpf"], login["senha"], log)
+    return entrar_por_certificado_e_aguardar(driver, log)
+
+
 def _url_interna(driver):
     try:
         return driver.execute_script("return location.href") or ""
@@ -311,28 +398,35 @@ def detectar_etapa(driver):
 
     atuais = driver.find_elements(By.CSS_SELECTOR, ".currentStep")
     atual = _normalizar(atuais[0].text) if atuais else ""
+    # O TJPR numera "2 - Tramitação do Processo" como etapa propria; o TJAM
+    # (mapeado ao vivo em 2026-08-14) NAO TEM essa etapa - o wizard la tem 8
+    # passos, nao 9, e cada numero a partir do 2 fica deslocado em -1 em
+    # relacao ao TJPR. Por isso a classificacao ignora o numero da etapa
+    # (so usa o ROTULO em texto) - funciona nos dois tribunais sem
+    # depender de qual numero cada um usa.
+    atual_sem_numero = re.sub(r"^\d+\s*-\s*", "", atual)
     corpo = _normalizar(driver.find_element(By.TAG_NAME, "body").text)
     url = _url_interna(driver).lower()
 
     if "CADASTRO DE PARTE" in atual:
         return "cadastro_parte"
-    if atual.startswith("1 - INFORMACOES INICIAIS"):
+    if atual_sem_numero.startswith("INFORMACOES INICIAIS"):
         return "informacoes_iniciais"
-    if atual.startswith("2 - TRAMITACAO DO PROCESSO"):
+    if atual_sem_numero.startswith("TRAMITACAO DO PROCESSO"):
         return "tramitacao"
-    if atual.startswith("3 - INFORMACOES PROCESSUAIS"):
+    if atual_sem_numero.startswith("INFORMACOES PROCESSUAIS"):
         return "informacoes_processuais"
-    if atual.startswith("4 - PARTES DO PROCESSO"):
+    if atual_sem_numero.startswith("PARTES DO PROCESSO"):
         return "partes"
-    if atual.startswith("5 - REPRESENTANTES"):
+    if atual_sem_numero.startswith("REPRESENTANTES"):
         return "representantes"
-    if atual.startswith("6 - ADVOGADOS"):
+    if atual_sem_numero.startswith("ADVOGADOS"):
         return "advogados"
-    if atual.startswith("7 - INFORMACOES ADICIONAIS"):
+    if atual_sem_numero.startswith("INFORMACOES ADICIONAIS"):
         return "informacoes_adicionais"
-    if atual.startswith("8 - JUNTADA DE DOCUMENTOS"):
+    if atual_sem_numero.startswith("JUNTADA DE DOCUMENTOS"):
         return "documentos"
-    if atual.startswith("9 - CARACTERISTICAS DO PROCESSO"):
+    if atual_sem_numero.startswith("CARACTERISTICAS DO PROCESSO"):
         return "caracteristicas"
     if (
         "MESA DO(A) ADVOGADO" in corpo
@@ -379,7 +473,7 @@ def abrir_nova_acao(driver, log=print):
     menu = _localizar_visivel_nos_contextos(
         driver,
         By.XPATH,
-        "//*[self::a or self::span][contains(normalize-space(.),'Ações 1') and contains(normalize-space(.),'Grau')]",
+        f"//*[self::a or self::span][contains({_xnorm()},'Ações 1') and contains({_xnorm()},'Grau')]",
     )
     if menu is None:
         raise ProjudiParou("menu 'Acoes 1o Grau' nao encontrado na Mesa do Advogado")
@@ -395,8 +489,8 @@ def abrir_nova_acao(driver, log=print):
         lambda d: _localizar_visivel_nos_contextos(
             d,
             By.XPATH,
-            "//*[self::a or self::span][normalize-space(.)='Cadastrar Nova Ação' "
-            "or normalize-space(.)='Cadastrar Nova Acao' or normalize-space(.)='Novo Processo']",
+            f"//*[self::a or self::span][{_xnorm()}='Cadastrar Nova Ação' "
+            f"or {_xnorm()}='Cadastrar Nova Acao' or {_xnorm()}='Novo Processo']",
         )
     )
     try:
@@ -409,6 +503,20 @@ def abrir_nova_acao(driver, log=print):
     _esperar_etapa(driver, "informacoes_iniciais")
     _log(log, "  OK: Projudi abriu o Cadastro de Processo no passo 1.")
     return "informacoes_iniciais"
+
+
+def _radio_por_name_valor(driver, name, valor):
+    """
+    Localiza um <input type=radio> por name+value em vez de id.
+
+    Padrao confirmado ao vivo no TJAM em 2026-08-14 (etapas 1 e 2 do
+    wizard): so o radio "Sim" ganha um id proprio (ex.:
+    "flagProcessoDependente", "flagProcessoExecucao") - o radio "Não"
+    correspondente existe no DOM SEM NENHUM id, so com o mesmo name. O TJPR
+    tem id nos dois ("...Nao"), mas buscar por name+value funciona nos dois
+    tribunais.
+    """
+    return driver.find_element(By.XPATH, f"//input[@name='{name}' and @value='{valor}']")
 
 
 def _selecionar_texto_exato(select_el, texto, descricao):
@@ -425,7 +533,7 @@ def preencher_informacoes_iniciais(driver, dados, log=print):
     if detectar_etapa(driver) != "informacoes_iniciais":
         return False
     entrar_conteudo(driver)
-    nao = driver.find_element(By.ID, "flagProcessoDependenteNao")
+    nao = _radio_por_name_valor(driver, "flagProcessoDependente", "false")
     if not nao.is_selected():
         nao.click()
     cidade = dados.get("cidade")
@@ -435,13 +543,35 @@ def preencher_informacoes_iniciais(driver, dados, log=print):
     WebDriverWait(driver, TIMEOUT).until(
         lambda d: len(Select(d.find_element(By.ID, "codAreaDeVaras")).options) > 1
     )
-    alvo = f"Vara Cível de {cidade}"
-    area = _selecionar_texto_exato(driver.find_element(By.ID, "codAreaDeVaras"), alvo, "Competencia")
+    # "Vara Cível de {cidade}" (singular) e o padrao confirmado no TJPR, mas
+    # o TJAM (mapeado ao vivo em 2026-08-14, comarca de Manaus) usa o PLURAL
+    # "Varas Cíveis de {cidade}" - capitais com mais de uma vara civel
+    # parecem usar plural, comarcas menores usam singular. Tenta singular
+    # primeiro (compatibilidade com o que ja esta validado no TJPR) e cai
+    # pro plural so se o singular nao existir.
+    try:
+        area = _selecionar_texto_exato(
+            driver.find_element(By.ID, "codAreaDeVaras"), f"Vara Cível de {cidade}", "Competencia"
+        )
+    except ProjudiParou:
+        area = _selecionar_texto_exato(
+            driver.find_element(By.ID, "codAreaDeVaras"), f"Varas Cíveis de {cidade}", "Competencia"
+        )
     if "FAMILIA" in _normalizar(area):
         raise ProjudiParou(f"TRAVA DE SEGURANCA: competencia de Familia rejeitada: {area}")
     _log(log, f"  OK: Comarca='{escolhido}', competencia='{area}'.")
     driver.find_element(By.ID, "nextButton").click()
-    _esperar_etapa(driver, "tramitacao")
+    # O TJPR tem uma etapa "2 - Tramitação do Processo" (Juízo 100% Digital)
+    # entre Informações Iniciais e Informações Processuais; o TJAM (mapeado
+    # ao vivo em 2026-08-14) NAO tem essa etapa - o wizard vai direto pra
+    # Informações Processuais. Espera por qualquer uma das duas (quem chama,
+    # preencher_ate_final_da_etapa_4, ja trata "informacoes_processuais"
+    # como etapa valida e so chama preencher_tramitacao se ela realmente
+    # aparecer).
+    WebDriverWait(driver, TIMEOUT).until(
+        lambda d: detectar_etapa(d) in ("tramitacao", "informacoes_processuais")
+    )
+    entrar_conteudo(driver)
     return True
 
 
@@ -486,7 +616,7 @@ def preencher_informacoes_processuais(driver, log=print):
     if detectar_etapa(driver) != "informacoes_processuais":
         return False
     entrar_conteudo(driver)
-    nao = driver.find_element(By.ID, "flagProcessoExecucaoNao")
+    nao = _radio_por_name_valor(driver, "flagProcessoExecucao", "false")
     if not nao.is_selected():
         nao.click()
     _autocomplete(driver, "descricaoClasseProcessual", "idClasseProcessual", "Procedimento Comum Cível", "7 - Procedimento Comum Cível", log)
@@ -654,6 +784,40 @@ def _botao_pesquisar_endereco(driver):
         return botao
 
 
+def _confirmar_pesquisa_cep_endereco(driver, log=print):
+    """
+    Confirma a busca do CEP recem-digitado no campo 'enderecoForm.filtroCep'.
+
+    O TJPR tem um botao explicito "Pesquisar" (id vincButton) - ver
+    _botao_pesquisar_endereco. O TJAM (mapeado ao vivo em 2026-08-14) NAO
+    tem esse botao: assim que o CEP e digitado, o Projudi mostra uma
+    sugestao de autocomplete (div#ajaxAuto_enderecoForm.filtroCep > ul > li,
+    ex.: "69096145 - Rua Cananélia - Cidade Nova - Manaus/AM") e clicar
+    NELA e o que dispara o mesmo preenchimento automatico de
+    logradouro/bairro/UF/cidade que o botao Pesquisar faz no TJPR. Tenta a
+    sugestao primeiro (mais especifica pro TJAM); cai pro botao Pesquisar
+    se ela nao aparecer (TJPR).
+    """
+    try:
+        sugestao = WebDriverWait(driver, 5).until(
+            lambda d: next(
+                (
+                    li for li in d.find_elements(
+                        By.XPATH, "//div[@id=\"ajaxAuto_enderecoForm.filtroCep\"]//li"
+                    ) if li.is_displayed()
+                ),
+                False,
+            )
+        )
+        sugestao.click()
+        _log(log, "  OK: sugestao de CEP (autocomplete) clicada.")
+        return
+    except TimeoutException:
+        pass
+    _botao_pesquisar_endereco(driver).click()
+    _log(log, "  OK: botao 'Pesquisar' do endereco clicado; aguardando retorno do Projudi.")
+
+
 def _selecionar_resultado_documento_exato(driver, documento, nome_esperado, log=print):
     esperado = _digitos(documento)
     candidatos = []
@@ -703,7 +867,15 @@ def _selecionar_resultado_documento_exato(driver, documento, nome_esperado, log=
     corpo = driver.find_element(By.TAG_NAME, "body").text
     if esperado not in _digitos(corpo):
         raise ProjudiParou(f"tela de confirmacao mudou a identidade de {documento}")
-    if estado == "confirmacao":
+    # No TJPR, "Confirmação da Parte" e "Endereços" sao DUAS telas/dialogos
+    # separados (precisa clicar em "selectButton" de novo pra navegar da
+    # 1a pra 2a). No TJAM (mapeado ao vivo em 2026-08-14), as duas secoes
+    # vem JUNTAS na MESMA tela/dialogo - o texto "ENDERECOS" ja aparece no
+    # corpo mesmo antes de qualquer novo clique. Se a secao de enderecos ja
+    # esta presente, nao ha nova navegacao pra esperar: fica no mesmo
+    # contexto de iframe e deixa quem chama (_selecionar_ou_criar_endereco)
+    # continuar direto.
+    if estado == "confirmacao" and "ENDERECOS" not in _normalizar(corpo):
         driver.find_element(By.ID, "selectButton").click()
         driver.switch_to.parent_frame()
         _entrar_dialogo(driver, "enderecoSelecao")
@@ -1066,6 +1238,20 @@ def _preencher_campos_endereco_da_minuta(driver, dados_endereco):
     )
     _preencher_input(driver, "enderecoForm.bairro", dados_endereco.get("bairro") or "")
 
+    # "*Zona: Urbana/Rural" - obrigatorio no TJAM (mapeado ao vivo em
+    # 2026-08-14: "Zona é uma informação obrigatória!" travava o cadastro),
+    # mas o campo NAO existe em todo formulario do TJPR - so preenche se o
+    # radio realmente existir. Todos os enderecos das minutas do escritorio
+    # sao urbanos (nunca houve caso de zona rural); marca "Urbana" (value=1)
+    # sempre que o campo aparecer e ainda nao estiver marcado.
+    zonas = _elementos_por_id_ou_nome(driver, "enderecoForm.zona")
+    if zonas:
+        urbana = next(
+            (z for z in zonas if z.is_displayed() and z.get_attribute("value") == "1"), None
+        )
+        if urbana and not urbana.is_selected():
+            urbana.click()
+
     # O CEP de confirmação também deve permanecer sem pontuação. Alguns
     # formulários o deixam editável; outros o tornam readonly.
     campos_cep = _elementos_por_id_ou_nome(driver, "enderecoForm.cep")
@@ -1197,8 +1383,7 @@ def _preencher_formulario_endereco_aberto(driver, dados_endereco, log=print):
                 f"CEP digitado no formulario mudou: esperado {cep}, encontrado {digitado}"
             )
         _log(log, f"  OK: CEP {cep} digitado sem mascara no formulario 'Endereco -'.")
-        _botao_pesquisar_endereco(driver).click()
-        _log(log, "  OK: botao 'Pesquisar' do endereco clicado; aguardando retorno do Projudi.")
+        _confirmar_pesquisa_cep_endereco(driver, log)
         try:
             WebDriverWait(driver, 15).until(
                 lambda d: _digitos(_campo(d, "enderecoForm.cep").get_attribute("value"))
@@ -1253,6 +1438,28 @@ def _preencher_formulario_endereco_aberto(driver, dados_endereco, log=print):
             if "JA EXISTE UM ENDERECO SIMILAR" in norm or "ENDERECO SIMILAR" in norm:
                 _resolver_endereco_similar_inativo(driver, dados_endereco, log)
                 return
+            # TJAM (mapeado ao vivo em 2026-08-14): depois de "Salvar", o
+            # endereco novo E salvo com sucesso (campo oculto "enderecoId"
+            # deixa de ser "0"), mas o dialogo NAO fecha sozinho nem mostra
+            # "ENDERECOS" - fica parado numa tela de revisao "Endereço
+            # Principal - Parte X" (botoes Alterar/Remover/Voltar, sem
+            # Salvar/OK). O TJPR nunca mostra essa tela (fecha o dialogo
+            # direto). Clicar "Voltar" retorna pra lista de enderecos da
+            # parte, onde o endereco recem-criado ja aparece - so entao
+            # tenta selecionar o candidato exato da minuta (que agora deve
+            # bater, unico recem-criado com o texto exato da minuta).
+            if not _elementos_por_id_ou_nome(driver, "enderecoForm.filtroCep"):
+                id_endereco = _elementos_por_id_ou_nome(driver, "enderecoId")
+                valor_id = id_endereco[0].get_attribute("value") if id_endereco else ""
+                botao_voltar = _elementos_por_id_ou_nome(driver, "backButton")
+                if valor_id and valor_id != "0" and botao_voltar:
+                    _log(log, "  OK: novo endereco salvo (TJAM); voltando pra lista pra selecionar o recem-criado.")
+                    botao_voltar[0].click()
+                    WebDriverWait(driver, TIMEOUT).until(
+                        lambda d: "ENDERECOS" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+                    )
+                    _selecionar_endereco_exato(driver, dados_endereco, log)
+                    return
             if _elementos_por_id_ou_nome(driver, "enderecoForm.filtroCep") and (
                 "ALGUNS ERROS FORAM ENCONTRADOS" in norm
                 or "INFORMACAO OBRIGATORIA" in norm
@@ -1466,9 +1673,23 @@ def _parte_em_andamento(driver, dados):
 def _salvar_parte_em_andamento(driver, documento, nome, papel, log=print):
     """Salva a ficha aberta e confirma a identidade na tabela da etapa 4."""
     entrar_conteudo(driver)
-    codigos = driver.find_elements(By.ID, "codParte")
-    codigo = codigos[0].get_attribute("value").strip() if codigos else ""
-    if not codigo or codigo == "-1" or not _digitos(codigo):
+    # Confirmado ao vivo no TJAM em 2026-08-14: assim que o dialogo de
+    # endereco fecha, o campo "codParte" da ficha por tras (Cadastro de
+    # Parte) pode levar um instante pra ser preenchido via AJAX - ler
+    # imediato as vezes pega o valor ainda vazio/"-1", mesmo com a parte
+    # corretamente selecionada (confirmado relendo a tela alguns segundos
+    # depois: codParte ja estava populado). Por isso espera curta com
+    # polling antes de declarar erro, em vez de falhar na 1a leitura.
+    def _codigo_pronto(d):
+        codigos = d.find_elements(By.ID, "codParte")
+        codigo = codigos[0].get_attribute("value").strip() if codigos else ""
+        return codigo if codigo and codigo != "-1" and _digitos(codigo) else False
+
+    try:
+        codigo = WebDriverWait(driver, 8).until(_codigo_pronto)
+    except TimeoutException:
+        codigo = False
+    if not codigo:
         raise ProjudiParou(f"a ficha do {papel} '{nome}' ainda nao possui uma parte selecionada")
     nome_atual = driver.find_element(By.ID, "nomeParte").get_attribute("value").strip()
     if not nome_atual or (nome and _normalizar(nome_atual) != _normalizar(nome)):
@@ -1492,7 +1713,14 @@ def _retomar_endereco_da_parte_atual(driver, dados, etapa, log=print):
         _log(log, f"  PROJUDI: retomando o formulario de endereco aberto para {papel} '{nome}'.")
         _preencher_formulario_endereco_aberto(driver, endereco, log)
     elif etapa == "selecao_endereco":
-        _entrar_dialogo(driver, "enderecoSelecao")
+        # Sem filtro de URL: no TJPR o dialogo de selecao de endereco tem
+        # URL propria ("enderecoSelecao"), mas no TJAM (mapeado ao vivo em
+        # 2026-08-14) a selecao de endereco fica na MESMA URL/dialogo da
+        # Confirmacao da Parte (parteSelecao.do) - o filtro por substring
+        # nunca bate la. detectar_etapa ja confirmou que o dialogo visivel
+        # agora E de selecao de endereco (por conteudo, nao por URL), entao
+        # basta entrar no dialogo visivel atual.
+        _entrar_dialogo(driver)
         _log(log, f"  PROJUDI: retomando a selecao de endereco aberta para {papel} '{nome}'.")
         _selecionar_ou_criar_endereco(driver, endereco, log)
     else:
@@ -1736,6 +1964,79 @@ def _aguardar_assinatura_pin(driver, log=print, intervalo=4):
         time.sleep(0.75)
 
 
+def _preencher_senha_assinatura_se_possivel(driver, uf, log=print):
+    """
+    TJAM (mapeado ao vivo em 2026-08-14, confirmado com protocolo real do
+    cliente Deybson Araújo Pontes): "Assinar Arquivos" NAO abre o dialogo
+    NATIVO de PIN do token fisico (fluxo do TJPR/e-SAJ, ver
+    _aguardar_assinatura_pin) - a assinatura e feita direto na pagina com o
+    campo '#senhaCertificado', usando a MESMA senha do login (credentials/
+    logins_tribunais.json). Sem preencher esse campo, o Projudi recusa com
+    "Campo senha não preenchido." e o clique em Assinar fica em loop.
+
+    IMPORTANTE (pedido explicito do usuario 2026-08-14): a 1a tentativa
+    automatizada de LOGIN com essa mesma senha tinha travado com "Usuario
+    ou senha invalidos!" (ver entrar_por_cpf_senha_e_aguardar) - o usuario
+    reconferiu ao vivo, reenviou a MESMA senha manualmente e funcionou, e
+    essa MESMA senha tambem assinou os documentos com sucesso aqui. Ou
+    seja, a senha cadastrada esta CORRETA; a falha do login foi um lapso
+    pontual (suspeita de bot-detection/digitacao rapida demais, ja mitigada
+    com retry + digitacao char-a-char em entrar_por_cpf_senha_e_aguardar) -
+    NUNCA motivo pra desconfiar da senha salva ou pedir uma nova.
+
+    Retorna True se preencheu (campo existia e havia login cadastrado),
+    False caso contrario (TJPR sem esse campo, ou UF sem login salvo - cai
+    no fluxo nativo de PIN de token normalmente).
+    """
+    campos_senha = _elementos_por_id_ou_nome(driver, "senhaCertificado")
+    if not campos_senha or not campos_senha[0].is_displayed():
+        return False
+    login = login_tribunal.obter_login(uf, "Projudi") if uf else None
+    if not login:
+        _log(
+            log,
+            "  AVISO: esta tela pede senha pra assinar (#senhaCertificado), mas nao ha login "
+            f"cadastrado pra UF={uf} em credentials/logins_tribunais.json - deixando em branco "
+            "pro usuario preencher manualmente.",
+            "WARNING",
+        )
+        return False
+    campo = campos_senha[0]
+    campo.clear()
+    for ch in login["senha"]:
+        campo.send_keys(ch)
+        time.sleep(0.03)
+    _log(log, "  OK: campo de senha de assinatura (#senhaCertificado) preenchido.")
+    return True
+
+
+def _assinar_documentos(driver, uf, log=print):
+    """
+    Clica "Assinar Arquivos" e resolve os dois fluxos possiveis de
+    assinatura do Projudi, ligados na 1a tentativa: se o campo de senha
+    web (#senhaCertificado, TJAM) ja estiver visivel ANTES do clique,
+    preenche antes de clicar (evita a viagem de ida-e-volta pelo erro
+    "Campo senha não preenchido."); se so aparecer DEPOIS do primeiro
+    clique (nao confirmado ainda em qual ordem exata o TJAM mostra o
+    campo), reclica uma vez apos preencher. Em qualquer outro tribunal
+    (TJPR/e-SAJ, sem esse campo), o comportamento e identico ao de antes:
+    so clica e espera o PIN nativo do token.
+    """
+    _preencher_senha_assinatura_se_possivel(driver, uf, log)
+    driver.find_element(By.ID, "assinarButton").click()
+    try:
+        WebDriverWait(driver, 6).until(
+            lambda d: d.find_elements(By.ID, "closeButton")
+            or "CAMPO SENHA" in _normalizar(d.find_element(By.TAG_NAME, "body").text)
+        )
+    except TimeoutException:
+        pass
+    if not driver.find_elements(By.ID, "closeButton"):
+        if _preencher_senha_assinatura_se_possivel(driver, uf, log):
+            driver.find_element(By.ID, "assinarButton").click()
+    _aguardar_assinatura_pin(driver, log)
+
+
 def enviar_e_classificar_documentos(driver, dados, log=print):
     """
     Etapa 8 - Juntada de Documentos: mapeada e validada ao vivo em
@@ -1798,7 +2099,19 @@ def enviar_e_classificar_documentos(driver, dados, log=print):
         sel = Select(select_el)
         ja_detectado = sel.first_selected_option.get_attribute("value")
         tipo_esperado = _tipo_documento_padrao_projudi(nome_arquivo)
-        if ja_detectado and ja_detectado != "0":
+        # So confia na auto-classificacao do proprio Projudi se ela BATER
+        # com o mapeamento fixo (quando existe um), ou se nao houver
+        # mapeamento fixo pra esse arquivo. Confirmado ao vivo no TJAM em
+        # 2026-08-14: a lista de "Tipo do Arquivo" la e bem curta e voltada
+        # pra processo criminal (sem "Comprovante de Pagamento" etc - ver
+        # aviso abaixo), e o heuristico do Projudi por nome de arquivo
+        # "adivinhou" "Extratos Bancários...pdf" como "Mandados Extra
+        # Central de Mandados" (categoria sem NENHUMA relacao) - o TJPR
+        # nunca mostrou esse problema (a lista dele tem categoria propria
+        # pra cada caso), entao confiar cegamente so funcionava la.
+        if ja_detectado and ja_detectado != "0" and (
+            not tipo_esperado or _normalizar(sel.first_selected_option.text) == _normalizar(tipo_esperado)
+        ):
             _log(log, f"  OK: '{nome_arquivo}' auto-classificado pelo Projudi como '{sel.first_selected_option.text}'.")
             continue
         if not tipo_esperado:
@@ -1817,6 +2130,23 @@ def enviar_e_classificar_documentos(driver, dados, log=print):
                 "WARNING",
             )
         opcoes = [o for o in sel.options if _normalizar(o.text) == _normalizar(tipo_esperado)]
+        if len(opcoes) != 1 and _normalizar(tipo_esperado) != "OUTROS":
+            # CLASSIFICACAO_DOCUMENTOS_PROJUDI foi mapeado ao vivo no TJPR;
+            # confirmado ao vivo no TJAM em 2026-08-14 que a lista de "Tipo
+            # do Arquivo" la e MUITO mais curta e nao tem varias categorias
+            # do TJPR (ex.: sem "Comprovante de Pagamento", "Comprovante de
+            # Residência", "CPF", "Laudo Médico Oficial") - mesma regra do
+            # "sem mapeamento fixo conhecido" acima: cai em "Outros" em vez
+            # de travar o cliente inteiro so porque a categoria esperada nao
+            # existe NESTE tribunal.
+            _log(
+                log,
+                f"  AVISO: tipo '{tipo_esperado}' nao existe (ou nao e unico) na lista deste tribunal "
+                f"pra '{nome_arquivo}' - usando 'Outros'.",
+                "WARNING",
+            )
+            tipo_esperado = "Outros"
+            opcoes = [o for o in sel.options if _normalizar(o.text) == "OUTROS"]
         if len(opcoes) != 1:
             raise ProjudiParou(f"tipo '{tipo_esperado}' nao e opcao exata e unica pra '{nome_arquivo}'")
         sel.select_by_value(opcoes[0].get_attribute("value"))
@@ -1829,8 +2159,7 @@ def enviar_e_classificar_documentos(driver, dados, log=print):
             time.sleep(0.5)
         _log(log, f"  OK: '{nome_arquivo}' classificado manualmente como '{tipo_esperado}'.")
 
-    driver.find_element(By.ID, "assinarButton").click()
-    _aguardar_assinatura_pin(driver, log)
+    _assinar_documentos(driver, dados.get("uf"), log)
     _log(log, "  OK: documentos assinados.")
     driver.find_element(By.ID, "closeButton").click()
 
@@ -1870,8 +2199,10 @@ def preencher_caracteristicas_e_protocolar(driver, dados, log=print):
         return False
     entrar_conteudo(driver)
     pede_urgencia = bool(dados.get("pedido_urgencia"))
-    campo_id = "pedidoUrgenciaSim" if pede_urgencia else "pedidoUrgenciaNao"
-    driver.find_element(By.ID, campo_id).click()
+    # TJPR usa ids proprios pro "Sim"/"Nao" (pedidoUrgenciaSim/Nao); TJAM
+    # (mapeado ao vivo em 2026-08-14) so o "Sim" tem id (mesmo padrao ja
+    # visto nas etapas 1/2) - busca por name+value cobre os dois.
+    _radio_por_name_valor(driver, "pedidoUrgencia", "true" if pede_urgencia else "false").click()
     _log(log, f"  OK: Pedido de Urgencia={'Sim' if pede_urgencia else 'Nao'}.")
     driver.find_element(By.ID, "saveButton").click()
     time.sleep(3)

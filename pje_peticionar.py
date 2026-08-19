@@ -2572,6 +2572,21 @@ def protocolar_e_confirmar(driver, log=print, timeout_protocolo=90):
         log(f"  OK: tela ja mostrava o protocolo confirmado (retomada) - numero {confirmacao['numero_processo']}.")
         return {**confirmacao, "texto": texto_atual}
 
+    # BUG REAL confirmado ao vivo 2026-08-17 (PJe-TJBA, cliente Edney do
+    # Carmo Santos): o botao PROTOCOLAR SO aparece DEPOIS do conflito de
+    # competencia ser resolvido - quando o combo "Ha mais de uma
+    # competencia possivel..." esta em 'Selecione' (nada escolhido), o
+    # botao nem existe no DOM ainda. A ordem antiga (checar o botao ANTES
+    # de tentar resolver_conflito_competencia) levantava RuntimeError
+    # nesse caso mesmo sendo so o combo pendente - resolvido pelo usuario
+    # na mao (selecionou 'Cível') e 'Tentar Novamente' protocolou normal.
+    # Resolve o combo PRIMEIRO, so depois procura o botao.
+    try:
+        resolver_conflito_competencia(driver, "Cível", log=log)
+    except Exception as e:
+        log(f"  AVISO: tentativa de resolver conflito de competência falhou "
+            f"({eproc_peticionar._mensagem_curta(e)}) - seguindo mesmo assim (pode nao haver conflito nesse processo).")
+
     # BUG REAL confirmado ao vivo 2026-08-14 (PJe-TJDFT, cliente Adriano
     # Farias Souza Cavalcante): o id do botao NAO e sempre
     # 'formBotoesAcao:btnProtocolar' - no TJDFT e
@@ -2587,12 +2602,6 @@ def protocolar_e_confirmar(driver, log=print, timeout_protocolo=90):
             "PAROU: aba 'Protocolar Inicial' sem o botao PROTOCOLAR e sem confirmacao de protocolo "
             "ja visivel - revisar manualmente antes de tentar de novo."
         )
-
-    try:
-        resolver_conflito_competencia(driver, "Cível", log=log)
-    except Exception as e:
-        log(f"  AVISO: tentativa de resolver conflito de competência falhou "
-            f"({eproc_peticionar._mensagem_curta(e)}) - seguindo mesmo assim (pode nao haver conflito nesse processo).")
 
     handles_antes = set(driver.window_handles)
     log("  Clicando em PROTOCOLAR - PETICAO SENDO PROTOCOLADA (acao irreversivel)...")

@@ -44,7 +44,7 @@ def eproc_e_fallback(tj):
 def main():
     servico = pipeline.passo1_autenticar()
     clientes_folder_id = pipeline.passo3_localizar_pasta_clientes(servico)
-    clientes = pipeline.passo4_baixar_pastas_conferido(servico, clientes_folder_id)
+    clientes, _registro_aptidao = pipeline.passo4_baixar_pastas_conferido(servico, clientes_folder_id)
     catalogo = extrair_endereco.carregar_catalogo_tj()
 
     linhas = []

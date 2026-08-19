@@ -193,26 +193,23 @@ RE_CIDADE_UF = re.compile(
 RE_CEP = re.compile(r"CEP\s*(\d{2}\.?\d{3}-?\d{3})", re.IGNORECASE)
 RE_NUMERO_ENDERECO = re.compile(r"n[ºo°]\.?\s*([\d.]+)", re.IGNORECASE)
 
-# Valor da causa: confirmado contra as 12 minutas reais em carteira em 2026-07-27
-# (regex antiga so cobria "Dá-se à causa o valor de R$X", mas a redacao real varia,
-# ex: "Dá-se à causa, para os efeitos legais, o valor de R$X" ou quebras de linha
-# no meio) - o usuario sugeriu procurar as duas expressoes "à causa" e "o valor de"
-# proximas uma da outra (ate 80 caracteres de distancia) e capturar o R$ que vem
-# logo depois. Bateu nas 12/12 minutas reais.
-#
-# '(?:\w+\s+){0,2}' entre "valor" e "de": CONFIRMADO AO VIVO 2026-08-07
-# (cliente Viviane Souza Vilas Boas) - a redacao "Dá-se à causa o valor
-# ESTIMADO de R$ 33.000,00" tem um adjetivo colado entre "valor" e "de" que
-# a versao anterior (exigia "valor de" grudado) nao cobria, retornando None
-# e derrubando o cliente inteiro em "Nao consegui extrair o valor da causa
-# da minuta". Aceita ate 2 palavras quaisquer no meio (cobre "estimado",
-# "aproximado", "atribuído" etc. sem precisar enumerar cada adjetivo usado
-# pelas diferentes minutas) - nunca exige um adjetivo especifico, so ABRE
-# espaco pra um existir.
-RE_VALOR_CAUSA = re.compile(
-    r"à\s+causa.{0,80}?o\s+valor\s+(?:\w+\s+){0,2}de\s*R\$\s*([\d.]+,\d{2})",
-    re.IGNORECASE | re.DOTALL,
-)
+# Valor da causa - REPROGRAMADO por pedido explicito do usuario 2026-08-17
+# (2a vez que pede - regex de FRASE EXATA e um jogo de gato-e-rato: cada
+# modelo novo de minuta com fraseado diferente quebra a extracao e derruba
+# o cliente inteiro em "Nao consegui extrair o valor da causa da minuta".
+# Confirmado ao vivo: "Dá-se à causa o valor de R$X" (modelo classico) E
+# "Valor da causa: R$X" (modelo "PREMIUM", cliente Daniella Dinalli de
+# Almeida Brandão) sao dois fraseados DIFERENTES que uma regex de frase
+# nunca cobre os dois ao mesmo tempo sem virar uma lista infinita de
+# variantes). Em vez de casar uma frase inteira, procura as palavras
+# ISOLADAS "valor" e "causa" (em qualquer ordem) pertinho de uma quantia
+# "R$ X,XX" - robusto contra qualquer fraseado novo que ainda mencione
+# essas 2 palavras perto do valor (garantido: toda minuta fala de "valor"
+# e "causa" no pedido de valor da causa, universal em peticoes CPC).
+JANELA_VALOR_CAUSA = 150  # caracteres de contexto ANTES da quantia R$ onde "valor"/"causa" precisam aparecer
+_RE_PALAVRA_VALOR = re.compile(r"\bvalor\b", re.IGNORECASE)
+_RE_PALAVRA_CAUSA = re.compile(r"\bcausa\b", re.IGNORECASE)
+_RE_QUANTIA_REAIS = re.compile(r"R\$\s*([\d.]+,\d{2})")
 
 # Foro Regional/Central: nao e mais so em Sao Paulo (confirmado em 2026-07-26/27
 # contra 12 minutas de SP - Elisa Fernandes foi pro "FORO CENTRAL" com valor
@@ -932,12 +929,21 @@ def extrair_endereco_e_uf_pdf(caminho_pdf):
 
 def extrair_valor_causa(texto):
     """
-    Extrai o valor da causa (ex: "350.000,00") do texto da minuta, procurando
-    as expressoes "à causa" e "o valor de" proximas uma da outra e capturando
-    o numero apos o R$ que vem em seguida. Retorna None se nao encontrar.
+    Extrai o valor da causa (ex: "350.000,00") do texto da minuta -
+    procura por PALAVRAS ISOLADAS (nao frase exata, ver nota historica
+    acima de JANELA_VALOR_CAUSA): pra cada quantia "R$ X,XX" encontrada no
+    texto, confere se "valor" E "causa" aparecem os 2 nos JANELA_VALOR_
+    CAUSA caracteres imediatamente ANTES dela. Retorna a PRIMEIRA quantia
+    que bater (minutas sempre declaram o valor da causa antes de citar
+    valores de transacoes/perdas individuais mais a frente no texto).
+    Retorna None se nenhuma quantia tiver as 2 palavras por perto (nunca
+    inventa).
     """
-    m = RE_VALOR_CAUSA.search(texto)
-    return m.group(1) if m else None
+    for m in _RE_QUANTIA_REAIS.finditer(texto):
+        contexto = texto[max(0, m.start() - JANELA_VALOR_CAUSA):m.start()]
+        if _RE_PALAVRA_VALOR.search(contexto) and _RE_PALAVRA_CAUSA.search(contexto):
+            return m.group(1)
+    return None
 
 
 def extrair_pedido_urgencia(texto):

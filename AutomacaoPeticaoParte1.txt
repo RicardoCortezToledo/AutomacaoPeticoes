@@ -516,6 +516,10 @@ nao se preocupe quanto a questao da Autenhticator no google cloud para poder ent
 ao Clicar em Salvar, ele pegaria a base do codigo e pastas em C:\desenv\AutomacaoPeticoes\GoogleDrive e jogaria toda para dentro da pasta C:\desenv\AutomacaoPeticoes\GoogleDrive\<nome do projeto>, ja colocaria a imagem na pasta C:\desenv\AutomacaoPeticoes\GoogleDrive\<nome do projeto>\imagens, entraria codigo, na funcao de interface e mudaria o nome do label acima, etc. A ideia seria vender para varios escritorios.
 Crie esse projeto completo la. 
 ---------------------------------------------------------------------------------------------
+ficou top o replicador de automacoes, parabens. Agora eu quero que vc coloque diversos quadradinhos com cores escuras para eu escolher qual vai ser a cor de fundo do app do escritorio. Tons indo de azul, marron, cinza escuro e um preto mais claro
+quero tb que o usuario escolha se a imagem ficara centralizada (como esta hpe) ou se ela cobrira 100% do panel/div pai.
+quero tb um botao que mostre um Preview de como ficara a janela principal do novo projeto
+---------------------------------------------------------------------------------------------
 
 
  

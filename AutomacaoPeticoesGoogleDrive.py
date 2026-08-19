@@ -420,6 +420,11 @@ class AutomacaoDriveApp(ctk.CTk):
         self.log_text.tag_config("STEP", foreground="#38BDF8", font=("Consolas", 11, "bold"))
         self.log_text.tag_config("WARNING", foreground="#FACC15", font=("Consolas", 11, "bold"))
         self.log_text.tag_config("ERROR", foreground="#F87171", font=("Consolas", 11, "bold"))
+        # Candidato CONFERIDO apto/inapto a entrar na fila/listView (ver
+        # main._log_aptidao) - fonte maior que o resto do log, pedido
+        # explicito do usuario pra achar rapido no meio do log (2026-08-17).
+        self.log_text.tag_config("APTO", foreground="#22C55E", font=("Consolas", 14, "bold"))
+        self.log_text.tag_config("INAPTO", foreground="#EF4444", font=("Consolas", 14, "bold"))
 
         self._setup_treeview_fila()
 

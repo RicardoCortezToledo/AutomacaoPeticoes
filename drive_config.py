@@ -9,8 +9,11 @@ Existe pra permitir que o Replicador
 (C:\\desenv\\AutomacaoPeticoes\\Replicador Projeto AutomacaoPeticoes) gere
 copias deste projeto pra outros escritorios sem editar drive_client.py/
 main.py na mao - cada copia so precisa do seu proprio
-credentials/drive_config.json (+ client_secret.json proprio, feito a mao
-pelo usuario no Google Cloud Console).
+credentials/drive_config.json. Todo escritorio gerado pelo Replicador
+aponta pro mesmo Google Drive (conta do Fernando) e ja sai com
+client_secret.json pronto (copiado automaticamente pelo Replicador) -
+so escritorios com Drive proprio (ex: Claudia/NB Advocacia) tem
+client_secret.json diferente, colado a mao.
 
 Quando "nome_pasta_pai" esta vazio (escritorio novo, sem saber o nome da
 pasta raiz no Drive dele), main.py.passo3_localizar_pasta_clientes busca

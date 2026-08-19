@@ -56,6 +56,7 @@ import orquestrador_eproc
 import telegram_alertas
 import verificar_minuta
 import verificar_pdf
+import whatsapp_client
 from extrair_endereco import carregar_catalogo_tj
 
 # Nomes de pasta no Drive trazem emojis (ex: "🔵 CONFERIDO - Nome"), garante que o
@@ -103,6 +104,58 @@ def _pasta_tem_status_conferido(nome):
     return EMOJI_CONFERIDO_OK in (nome or "") and bool(
         re.search(r"\bCONFERIDO\b", normalizado)
     )
+
+
+def _log_aptidao(nome, apto, motivo=None):
+    """
+    Loga se um candidato '🔵 CONFERIDO' esta APTO (atende os pre-requisitos
+    pra distribuicao) ou INAPTO (conferido, mas com pendencia real - falta
+    documento, colchete pendente no PDF etc.) a entrar na fila/listView -
+    pedido explicito do usuario 2026-08-17: verde/vermelho e fonte maior
+    (ver tags "APTO"/"INAPTO" em AutomacaoPeticoesGoogleDrive.py). Chamada
+    tanto no momento em que cada candidato e avaliado (passo4/passo6)
+    quanto de novo no resumo final antes da listView aparecer (ver main()).
+    Retorna o registro (reaproveitado no resumo final).
+    """
+    if apto:
+        log(f"{nome}: APTO", "APTO")
+    else:
+        log(f"{nome}: INAPTO" + (f" ({motivo})" if motivo else ""), "INAPTO")
+    return {"nome": nome, "apto": apto, "motivo": motivo}
+
+
+def _notificar_inaptos_via_whatsapp(registro_aptidao_total, config):
+    """
+    Manda pro contato de pendencias (credentials/configuracoes.json,
+    'pendencias_nome'/'pendencias_numero' - ver configuracoes.py) a lista
+    de clientes INAPTOS (bola vermelha) desta execucao, cada linha com
+    "🔴 Nome: motivo" - pedido explicito do usuario 2026-08-18, disparado
+    logo apos passo4b, ANTES da listView/Treeview aparecer (ver main()).
+    Nunca bloqueia o pipeline: se nao houver inapto nenhum, ou o contato
+    de pendencias nao estiver configurado, so loga e segue (nao e um envio
+    critico pos-protocolo como notificar_protocolo_via_whatsapp, que tem
+    fallback pro Telegram - aqui e so um aviso de conveniencia).
+    """
+    inaptos = [item for item in registro_aptidao_total if not item["apto"]]
+    if not inaptos:
+        return
+
+    numero = (config.get("pendencias_numero") or "").strip()
+    if not numero:
+        log("AVISO: ha cliente(s) INAPTO(s), mas 'pendencias_numero' nao esta configurado "
+            "(tela de Configuracoes) - notificacao via WhatsApp pulada.")
+        return
+
+    nome_contato = config.get("pendencias_nome") or numero
+    linhas = [f"🔴 {item['nome']}: {item['motivo'] or 'motivo nao informado'}" for item in inaptos]
+    mensagem = f"Clientes INAPTOS nesta execução ({len(inaptos)}):\n\n" + "\n".join(linhas)
+
+    log(f"Enviando lista de {len(inaptos)} cliente(s) INAPTO(s) para '{nome_contato}' via WhatsApp...")
+    ok = whatsapp_client.enviar_whatsapp_com_retentativas(numero, mensagem, log_fn=log)
+    if ok:
+        log(f"OK: lista de INAPTOS enviada para '{nome_contato}'.")
+    else:
+        log(f"AVISO: falha ao enviar lista de INAPTOS para '{nome_contato}' apos varias tentativas.")
 
 
 def log(msg, level=None):
@@ -387,6 +440,7 @@ def passo4_baixar_pastas_conferido(servico, clientes_folder_id):
     _remover_pastas_locais_sem_correspondencia_conferido(conferidas)
 
     clientes = []
+    registro_aptidao = []
     for idx, pasta in enumerate(conferidas, 1):
         controle_execucao.verificar_pausa()
         # So baixa CONFERIDO "puro" (sem parentese) ou "(FALTA: apoio)" - Documentos
@@ -402,6 +456,9 @@ def passo4_baixar_pastas_conferido(servico, clientes_folder_id):
                 f"'({parentese})' - NAO baixando ainda."
             )
             _apagar_pasta_local_com_pendencia(pasta["name"])
+            registro_aptidao.append(
+                _log_aptidao(_nome_cliente_limpo(pasta["name"]), False, f"faltam documentos ({parentese})")
+            )
             continue
 
         nome_pasta_seguro = drive_client.nome_seguro(pasta["name"])
@@ -423,7 +480,7 @@ def passo4_baixar_pastas_conferido(servico, clientes_folder_id):
         log(f"  OK: '{pasta['name']}' baixada em: {destino_local}")
         clientes.append({"local": destino_local, "drive_id": pasta["id"], "nome": pasta["name"]})
 
-    return clientes
+    return clientes, registro_aptidao
 
 
 def _remover_arvore_local(caminho, log_fn=None):
@@ -870,7 +927,7 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
     eproc_peticionar.coletar_dados_cliente - esses dados alimentam tanto a
     fila eproc quanto a fila dos demais sistemas (ver montar_filas).
 
-    Retorna (clientes_prontos, inconsistencias_pdf):
+    Retorna (clientes_prontos, inconsistencias_pdf, registro_aptidao):
     - clientes_prontos: lista de dict {"cliente": ..., "dados": ...}
       pros clientes aptos a entrar nas filas de processamento.
     - inconsistencias_pdf: lista de dict {"nome": ..., "pagina": ...}
@@ -878,6 +935,9 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
       tipo de inconsistencia que tem numero de pagina) - usada pra
       exibir essas linhas em destaque na Treeview da GUI (ver
       ao_montar_fila em main()).
+    - registro_aptidao: um item por cliente avaliado aqui (ver
+      _log_aptidao) - combinado com o de passo4_baixar_pastas_conferido
+      pra montar o resumo APTO/INAPTO exibido antes da listView (main()).
     """
     log("=" * 70)
     log("PASSO 6 - Verificando inconsistencias e coletando dados da minuta de cada cliente...")
@@ -885,6 +945,7 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
     pendencias = []
     nomes_inconsistentes = []
     clientes_prontos = []
+    registro_aptidao = []
     inconsistencias_pdf = []
 
     for cliente in clientes:
@@ -949,6 +1010,9 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
                     "uf": uf_exibicao,
                     "site": site_exibicao,
                 })
+                registro_aptidao.append(
+                    _log_aptidao(nome_limpo, False, f"pendências [{marcacao['conteudo']}] pág. {marcacao['pagina']}")
+                )
                 continue
 
             # Sem colchete pendente: se uma pasta INCONSISTENCIA CONFERIDO tivesse
@@ -970,6 +1034,7 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
                 )
                 nomes_inconsistentes.append(nome_limpo)
                 pendencias.append({"nome": nome_limpo, "descricao": f"faltam documentos ({parentese})"})
+                registro_aptidao.append(_log_aptidao(nome_limpo, False, f"faltam documentos ({parentese})"))
                 continue
 
             try:
@@ -978,10 +1043,12 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
                 log(f"    AVISO: nao consegui coletar os dados completos da minuta de '{nome_cliente}': {e}")
                 nomes_inconsistentes.append(nome_limpo)
                 pendencias.append({"nome": nome_limpo, "descricao": f"falha ao extrair dados da minuta ({e})"})
+                registro_aptidao.append(_log_aptidao(nome_limpo, False, "falha ao extrair dados da minuta"))
                 continue
 
             log(f"    OK: dados coletados - UF={dados['uf']}, valor=R$ {dados['valor_causa']}")
             clientes_prontos.append({"cliente": cliente, "dados": dados})
+            registro_aptidao.append(_log_aptidao(nome_limpo, True))
             continue
 
         # Pedido explicito do usuario 2026-08-08: nao verifica mais a
@@ -991,6 +1058,7 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
         # fila, sem marcar inconsistencia) ate a minuta ser promovida pra
         # PDF na raiz.
         log(f"    AVISO: nenhum PDF de minuta na raiz de '{nome_cliente}' - pulando ate a minuta ser promovida pra PDF.")
+        registro_aptidao.append(_log_aptidao(nome_limpo, False, "minuta ainda nao promovida a PDF na raiz"))
         continue
 
     # Sempre exclui a imagem antiga antes de decidir - nunca deixa um arquivo de
@@ -1011,7 +1079,7 @@ def passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj):
     log("=" * 70)
     log(f"ESTATISTICAS:\n{texto_estatisticas}")
 
-    return clientes_prontos, inconsistencias_pdf
+    return clientes_prontos, inconsistencias_pdf, registro_aptidao
 
 
 # Nome curto pra coluna "Site" da mini-tabela (ver exibir_tabela_fila) por
@@ -1164,16 +1232,42 @@ def _agrupar_em_blocos_por_sistema(fila_ordenada):
     return blocos
 
 
-def exibir_tabela_fila(fila_ordenada):
-    """Mostra no log/Memo a mini-tabela de processamento, na ordem final real de execucao (ver ordem_final_fila)."""
+def exibir_tabela_fila(fila_ordenada, registro_aptidao_total=None, inconsistencias_pdf=None):
+    """
+    Mostra no log/Memo a mini-tabela de processamento, na ordem final real de
+    execucao (ver ordem_final_fila) - linhas APTAS (fila_ordenada) em verde,
+    seguidas das INAPTAS (registro_aptidao_total com apto=False) em vermelho,
+    fonte grande nas duas (ver tags "APTO"/"INAPTO" em
+    AutomacaoPeticoesGoogleDrive.py) - pedido explicito do usuario 2026-08-17
+    pra bater o olho na fila inteira (quem entra e quem fica de fora) direto
+    nesta tabela, nao so no resumo em texto solto acima dela (ver main()).
+    Linha INAPTA usa "-" nas colunas Valor/Estado/Site quando o dado nao foi
+    coletado (so o gatilho de colchete pendente no PDF, em
+    inconsistencias_pdf, tem essas colunas com valor "best effort").
+    """
+    total_inaptos = len([r for r in (registro_aptidao_total or []) if not r["apto"]])
     log("=" * 70)
-    log(f"FILA DE PROCESSAMENTO - {len(fila_ordenada)} cliente(s), na ordem configurada em Configuracoes:")
+    log(
+        f"FILA DE PROCESSAMENTO - {len(fila_ordenada)} apto(s), {total_inaptos} inapto(s), "
+        "na ordem configurada em Configuracoes:"
+    )
     log(f"{'Cliente':<32}{'Valor Causa':>16}   {'Estado':^7} {'Site':<14}")
     log("-" * 78)
     for entrada in fila_ordenada:
         nome = _nome_cliente_limpo(os.path.basename(entrada["dados"]["pasta_cliente"]))
         valor_fmt = f"R$ {entrada['dados']['valor_causa']}"
-        log(f"{nome:<32}{valor_fmt:>16}   {entrada['uf']:^7} {entrada['site_label']:<14}")
+        log(f"{nome:<32}{valor_fmt:>16}   {entrada['uf']:^7} {entrada['site_label']:<14}", "APTO")
+
+    if registro_aptidao_total:
+        dados_inconsistencia = {item["nome"]: item for item in (inconsistencias_pdf or [])}
+        for item in registro_aptidao_total:
+            if item["apto"]:
+                continue
+            extra = dados_inconsistencia.get(item["nome"])
+            valor_fmt = extra["valor"] if extra else "-"
+            uf = extra["uf"] if extra else "-"
+            site = extra["site"] if extra else "-"
+            log(f"{item['nome']:<32}{valor_fmt:>16}   {uf:^7} {site:<14}", "INAPTO")
     log("-" * 78)
 
 
@@ -1202,14 +1296,16 @@ def main():
     servico = passo1_autenticar()
     passo2_baixar_pipeline_pdf(servico)
     clientes_folder_id = passo3_localizar_pasta_clientes(servico)
-    clientes = passo4_baixar_pastas_conferido(servico, clientes_folder_id)
+    clientes, registro_aptidao_passo4 = passo4_baixar_pastas_conferido(servico, clientes_folder_id)
     passo4b_limpar_pastas_distribuidas_no_drive(servico, clientes_folder_id)
 
     catalogo_tj = carregar_catalogo_tj()
     if not catalogo_tj:
         log("AVISO: tj_catalog.json vazio ou nao encontrado - filas de processamento ficarao vazias.")
 
-    clientes_prontos, inconsistencias_pdf = passo6_vetting_e_coleta_dados(servico, clientes, catalogo_tj)
+    clientes_prontos, inconsistencias_pdf, registro_aptidao_passo6 = passo6_vetting_e_coleta_dados(
+        servico, clientes, catalogo_tj
+    )
     fila_eproc, fila_outros = montar_filas(clientes_prontos, catalogo_tj)
 
     # Ordem de execucao entre eProc/PJe/e-SAJ/Projudi (ou "Nenhuma" - so por
@@ -1220,7 +1316,23 @@ def main():
     # que realmente vai rodar.
     config = configuracoes.carregar_configuracoes()
     fila_ordenada = ordem_final_fila(fila_eproc, fila_outros, config)
-    exibir_tabela_fila(fila_ordenada)
+
+    # Resumo final APTO/INAPTO (ver _log_aptidao) - reloga, um abaixo do
+    # outro, TODOS os candidatos ja avaliados em passo4/passo6 (verde/
+    # vermelho, fonte maior no Memo da GUI), logo ANTES da listView/
+    # Treeview aparecer (exibir_tabela_fila/ao_montar_fila abaixo) - pedido
+    # explicito do usuario 2026-08-17, pra bater o olho no log e ja saber
+    # quem vai entrar na fila antes mesmo da tabela renderizar.
+    registro_aptidao_total = registro_aptidao_passo4 + registro_aptidao_passo6
+    if registro_aptidao_total:
+        log("=" * 70)
+        log("RESUMO - candidatos APTOS/INAPTOS a entrar na fila:")
+        for item in registro_aptidao_total:
+            _log_aptidao(item["nome"], item["apto"], item["motivo"])
+
+    _notificar_inaptos_via_whatsapp(registro_aptidao_total, config)
+
+    exibir_tabela_fila(fila_ordenada, registro_aptidao_total, inconsistencias_pdf)
 
     if ao_montar_fila:
         # Inconsistencias primeiro (nao entram na fila de processamento, so

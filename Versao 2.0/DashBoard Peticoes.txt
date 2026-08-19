@@ -1,0 +1,46 @@
+com base en todos os PDFs da pasta C:\desenv\AutomacaoPeticoes\GoogleDrive\Versao 2.0 e no seu historico relatorial que vc mesmo criou aqui, crie uma pagina HTML unica, salve no mesmo diretorio, que seja ja o esboco completo do que seria o DashBoard planejado nessses documentos de especificacoes da nova versao.
+obviamente, todas as mensagens que serao conversadas com o usuario serao fakes.
+
+1. quero que vc monte um dashboard onde tenha no lado esquerdo alguns paineis mostrando (25% largura):
+	- Painel A CONFERIR
+		- bolas vermelhas com o nome do cliente na frente (ver prints anexos) = A CONFERIR. Sao nomes de clientes que ainda estao com pendencias na minuta criada pelo Robo gerador de minuta (um outro Robo que colocou os dados dos clientes no google drive)
+		- mostrar uns 5 nomes fakes com a bola vermelha
+		- ao clicar mostrar no lado direito um painelPai (75% largura) dividido em 2, onde:
+			- subpainel filho do painelPai com 35% de largura mostrando varios checkboxes para conferencia do advogado
+			- subpainel filho do painelPai com o restante da largura mostrando uma minuta completa em PDF (ver exemplo de minuta A CONFERIR na pasta C:\desenv\AutomacaoPeticoes\GoogleDrive\🔴 Felipe Mendonça da Conceição — A CONFERIR\A CONFERIR - Minuta Acao Ludopatia - Felipe Mendonça da Conceição (PREMIUM).pdf.
+			- dentro desse PDF tem uma serie de textos comecados com "[CONFERIR". os checkboxes do outro painel irao andar juntos com esses textos, seria uma especie de Confirma que o texto esta ok? se marcar o checkbox, e clicar Salvar la no final, dentro do subpainel filho do painelPai com 35% de largura, dai cria uma assinatura hash com PIN do advogado que ira para o item CONFERIDO
+	- Painel CONFERIDOS FALTAM DOCS
+		- bolas amarelas
+		- mostrar uns 5 nomes fakes com a bola amarela
+		- ao clicar mostrar no lado direito um painel completo com os nomes dos documentos que estao faltando
+
+	- Painel CONFERIDOS
+		- bolas azuis
+		- mostrar uns 5 nomes fakes com a bola azul
+		- ao clicar mostrar no lado direito um painel completo contendo dados como
+			Nome do Reu completo
+			CPF
+			Valor da Causa
+			Municipio/UF
+			Posicao da fila a ser processado pelo robo de peticoes
+
+	- Painel DISTRIBUIDOS
+		- coracao rosa
+		- mostrar uns 5 nomes fakes com coracao rosa
+		- ao clicar mostrar no lado direito um painel completo contendo dados como
+			Nome do Reu completo
+			CPF
+			Valor da Causa
+			Municipio/UF
+			Nro do Processo
+			Vara Civel para onde foi distribuida a acao
+			Fluxo do andamento do processo na Vara (logs com varias linhas simulando um andamento do processo)
+
+tudo falado acima foi com base no que eu entendi sobre os pdfs da proposta do novo projeto
+quero q vc adicione o seu conhecimento apos a leitura de todos os pdfs e de sua pitada de palpite, sugestoes de interface e implementacao
+
+crie uma interface grafica bonita, moderna, em modo escuro como nativo, mas podendo ir para o modo claro na barra de cima a direita.
+
+de o seu maximo. tudo tem que estar em apenas 1 arquivo HTML offline, para a navegacao ser a melhor possivel
+use os prints anexos para desenhar algo parecido nos paines a esquerda (sem esse fundo branco que peguei do google drive).
+Para o modo claro, use os mesmos tons pasteis q vc fez no CerebroGise

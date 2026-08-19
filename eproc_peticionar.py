@@ -1409,6 +1409,36 @@ def _confirmar_inclusao_assunto_se_necessario(driver, log, timeout=3):
         log("OK: nenhuma confirmacao extra de assunto necessaria (ex.: TJSP) - seguindo direto pra 'Proxima'.")
 
 
+def _fechar_alerta_assunto_ja_cadastrado(driver, log, timeout=3):
+    """
+    Fecha e RECONHECE COMO SUCESSO o alerta nativo "O Assunto já está
+    cadastrado. Verifique a lista abaixo." - BUG REAL confirmado ao vivo
+    2026-08-18 (eproc-TJMG, cliente Caique Lucas Campos De Miranda): esse
+    alerta aparece quando incluirAssunto() e chamado de novo pra um codigo
+    que JA esta na tabela (ex.: uma retomada automatica que nao reconheceu
+    o assunto ja incluido em body.text - ver codigo_assunto_ja_usado em
+    preencher_etapa2). Antes disso o alerta ficava aberto e bloqueava
+    QUALQUER find_element seguinte com UnexpectedAlertPresentException,
+    que virava o erro generico e ENGANOSO "codigo nao apareceu na tabela
+    de Assuntos selecionados" - escondendo que na verdade o assunto ja
+    estava la (nao era falha nenhuma, so uma tentativa redundante).
+    Retorna True se o alerta apareceu e confirmava duplicidade (assunto
+    CONFIRMADO presente), False se nenhum alerta apareceu (fluxo normal).
+    """
+    try:
+        alerta = WebDriverWait(driver, timeout).until(EC.alert_is_present())
+        texto = alerta.text
+        alerta.accept()
+    except Exception:
+        return False
+    texto_norm = verificar_minuta._sem_acento(texto or "").upper()
+    if "JA ESTA CADASTRADO" in texto_norm or "JA CADASTRADO" in texto_norm:
+        log(f"OK: alerta nativo confirmou que o assunto ja estava cadastrado: '{texto}' - aceito, considerado sucesso.")
+        return True
+    log(f"   AVISO: alerta JS inesperado apos incluir assunto: '{texto}' - aceito, mas nao reconheco como confirmacao de sucesso.")
+    return False
+
+
 def _pagina_tem_erro_duplicidade_eproc(driver):
     """
     True se a pagina atual e a tela de erro NATIVA do eProc "A combinacao
@@ -1558,6 +1588,12 @@ def preencher_etapa2(driver, competencias_excluidas=None):
 
         _confirmar_inclusao_assunto_se_necessario(driver, log)
 
+    # Checa PRIMEIRO se o eProc respondeu com o alerta nativo "O Assunto
+    # ja esta cadastrado" (ver _fechar_alerta_assunto_ja_cadastrado) -
+    # confirmacao direta de que o assunto ja esta na tabela, sem precisar
+    # (nem poder, com o alerta bloqueando find_element) checar o body.text.
+    ja_confirmado_por_alerta = _fechar_alerta_assunto_ja_cadastrado(driver, log)
+
     # 'incluido' guarda o CODIGO do assunto (nao so True/False) - confirma
     # que ele REALMENTE aparece na tabela de "Assuntos selecionados" antes
     # de seguir. Em tribunais sem o botao extra de confirmacao (ex.:
@@ -1568,15 +1604,16 @@ def preencher_etapa2(driver, competencias_excluidas=None):
     # "Escolha um assunto." mesmo com o assunto certo ja escolhido (visto
     # ao vivo de novo em 2026-07-31) - race condition entre o AJAX de
     # inclusao e o proximo clique, nao falta de assunto de verdade.
-    try:
-        WebDriverWait(driver, 10).until(lambda d: incluido in d.find_element(By.TAG_NAME, "body").text)
-    except Exception:
-        log(
-            f"AVISO: o codigo '{incluido}' nao apareceu na tabela de Assuntos "
-            "selecionados. Nao vou avancar para Partes.",
-            "ERROR",
-        )
-        return False
+    if not ja_confirmado_por_alerta:
+        try:
+            WebDriverWait(driver, 10).until(lambda d: incluido in d.find_element(By.TAG_NAME, "body").text)
+        except Exception:
+            log(
+                f"AVISO: o codigo '{incluido}' nao apareceu na tabela de Assuntos "
+                "selecionados. Nao vou avancar para Partes.",
+                "ERROR",
+            )
+            return False
 
     log(
         f"OK: assunto confirmado na tabela antes de avancar: busca "
@@ -1627,8 +1664,47 @@ def preencher_etapa2(driver, competencias_excluidas=None):
             log(f"   AVISO: combo de Competencia ainda nao apareceu (tentativa {tentativa_combo}/3): {_mensagem_curta(e)}")
             time.sleep(1.5 * tentativa_combo)
     if sel_comp is None:
-        log(f"AVISO: combo de Competencia (selNumCodCompetencia) nunca apareceu apos 3 tentativas: "
-            f"{_mensagem_curta(ultimo_erro_combo)}", "ERROR")
+        # CONFIRMADO AO VIVO 2026-08-17 (eproc-TJMS, cliente Edvaldo Coelho
+        # de Souza): nem todo eProc mostra o combo de Competencia nesta
+        # tela (Assuntos, etapa 2/5) - o TJMS simplesmente nao tem esse
+        # campo aqui (so arvore de Assuntos + tabela de selecionados),
+        # entao esperar por ele so desperdicava 3 tentativas (~45s) antes
+        # de desistir. Em vez de tratar como falha, clica 'Proxima'
+        # direto - se ALGUM tribunal realmente precisar da Competencia e
+        # ela nunca apareceu por erro de verdade, o proprio eProc barra o
+        # avanco (fica na etapa 2/5 ou mostra erro nativo), capturado pelo
+        # WebDriverWait abaixo igual ao fluxo normal.
+        log(
+            f"AVISO: combo de Competencia (selNumCodCompetencia) nunca apareceu apos 3 tentativas "
+            f"({_mensagem_curta(ultimo_erro_combo)}) - este eProc pode nao ter esse campo nesta tela "
+            "(confirmado no TJMS). Avancando direto sem selecionar Competencia."
+        )
+        driver.find_element(By.ID, "sbmProcessoEtapa2").click()
+        log("'Proxima >' (etapa 2, sem Competencia nesta tela) clicado.")
+
+        try:
+            WebDriverWait(driver, 15).until(
+                lambda d: "3 de 5" in d.title or _pagina_tem_erro_duplicidade_eproc(d)
+            )
+        except Exception:
+            log(
+                "AVISO: cliquei em 'Proxima' na etapa 2/5 (Assuntos, sem Competencia nesta tela), mas a "
+                "pagina nao avancou pra etapa 3/5 - pode ser lentidao do eproc ou algo na tela que a "
+                "automacao nao reconhece.",
+                "ERROR",
+            )
+            return False
+
+        if "3 de 5" in driver.title:
+            log(f"OK: chegou na etapa 3/5. Titulo: {driver.title}")
+            driver._vitorbot_competencia_valor_usada = None
+            return True
+
+        log(
+            "AVISO: 'Proxima' na etapa 2/5 (sem Competencia nesta tela) caiu no erro nativo de duplicidade "
+            "do eProc - sem combo de Competencia pra trocar, nao ha como tentar outra. Revisar manualmente.",
+            "ERROR",
+        )
         return False
     opcoes_comp_todas = [(o.get_attribute("value"), o.text) for o in sel_comp.options]
     opcoes_comp = [
@@ -1914,9 +1990,16 @@ def _preencher_cadastro_pessoa_fisica(driver, dados_pessoa, log_prefixo):
         try:
             campo = driver.find_element(By.ID, "txtProfissao")
             if not (campo.get_attribute("value") or "").strip():
+                # eProc-TJSP rejeita (alert JS "Tamanho do campo excedido") valor
+                # com mais de 30 caracteres em txtProfissao - visto ao vivo
+                # 2026-08-17, cliente Eder Ferraz de Carvalho, profissao extraida
+                # com 2+ segmentos da minuta ("X, Y") passando de 30 chars.
+                # send_keys nao respeita maxlength de campos com validacao via
+                # JS (so bloqueia maxlength nativo do HTML) - corta aqui antes.
+                profissao = dados_pessoa["profissao"][:30].strip(" ,")
                 campo.clear()
-                campo.send_keys(dados_pessoa["profissao"])
-                log(f"{log_prefixo}: Profissao preenchida a partir da minuta: '{dados_pessoa['profissao']}'.")
+                campo.send_keys(profissao)
+                log(f"{log_prefixo}: Profissao preenchida a partir da minuta: '{profissao}'.")
         except Exception:
             log(f"   AVISO: campo de Profissao nao encontrado na tela de cadastro ({log_prefixo}).")
 
@@ -1937,13 +2020,33 @@ def _preencher_cadastro_pessoa_fisica(driver, dados_pessoa, log_prefixo):
             log(f"   AVISO: nao consegui preencher o RG na tela de cadastro ({log_prefixo}): {_mensagem_curta(e)}")
 
     if dados_pessoa.get("sexo"):
-        try:
-            sel_sexo = Select(driver.find_element(By.ID, "selSexo"))
-            if _valor_select_vazio(sel_sexo.first_selected_option.get_attribute("value")):
-                sel_sexo.select_by_value(dados_pessoa["sexo"])
-                log(f"{log_prefixo}: Sexo preenchido a partir da concordancia da minuta ('brasileiro/a'): '{dados_pessoa['sexo']}'.")
-        except Exception as e:
-            log(f"   AVISO: nao consegui preencher o Sexo na tela de cadastro ({log_prefixo}): {_mensagem_curta(e)}")
+        # BUG REAL confirmado ao vivo 2026-08-18 (eproc-TJMG, cliente
+        # Caique Lucas Campos De Miranda): 'selSexo' pode existir no DOM
+        # mas ainda NAO estar visivel (ElementNotInteractableException)
+        # bem no instante em que esta funcao roda logo apos uma retomada
+        # da subpagina de Cadastro de Pessoa Fisica - a subpagina ainda
+        # esta terminando de recarregar. Pedido explicito do usuario: dar
+        # mais tempo pro campo aparecer, com retry, em vez de so logar
+        # AVISO e desistir na primeira tentativa.
+        ultimo_erro_sexo = None
+        for tentativa_sexo in range(1, 4):
+            try:
+                sel_sexo = WebDriverWait(driver, 5).until(
+                    EC.visibility_of_element_located((By.ID, "selSexo"))
+                )
+                sel_sexo = Select(sel_sexo)
+                if _valor_select_vazio(sel_sexo.first_selected_option.get_attribute("value")):
+                    sel_sexo.select_by_value(dados_pessoa["sexo"])
+                    log(f"{log_prefixo}: Sexo preenchido a partir da concordancia da minuta ('brasileiro/a'): '{dados_pessoa['sexo']}'.")
+                ultimo_erro_sexo = None
+                break
+            except Exception as e:
+                ultimo_erro_sexo = e
+                if tentativa_sexo < 3:
+                    time.sleep(1.5 * tentativa_sexo)
+        if ultimo_erro_sexo:
+            log(f"   AVISO: nao consegui preencher o Sexo na tela de cadastro ({log_prefixo}) apos 3 tentativas: "
+                f"{_mensagem_curta(ultimo_erro_sexo)}")
 
     # NAO tenta mais selecionar 'selLocalidade' aqui diretamente - BUG REAL
     # confirmado ao vivo em 2026-08-02 (eproc-TJSP, reu PJ 'IDEALIZE
@@ -2708,6 +2811,26 @@ def _consultar_e_incluir_parte(driver, tipo_pessoa, documento, log_prefixo, marc
                 or "cadastro de pessoa" in driver.title.lower()
             )
             if ainda_no_cadastro:
+                # BUG REAL confirmado ao vivo 2026-08-18 (eproc-TJMG,
+                # cliente Caique Lucas Campos, reu 'STORE PAY LTDA' CNPJ
+                # 66.870.385/0001-56): levantar o erro AQUI sem clicar
+                # 'Voltar' antes deixava o navegador PRESO nesta mesma
+                # tela de Cadastro de Pessoa Juridica pro resto da
+                # execucao - preencher_etapa4_reus so loga e passa pro
+                # proximo CNPJ (nunca reseta a pagina), entao TODO reu
+                # seguinte tentava 'selecionar Tipo Pessoa' nesta MESMA
+                # pagina morta e falhava identico, em cascata ate o fim da
+                # lista (parecia loop infinito, mas era so N falhas
+                # identicas em sequencia). Mesmo fallback ja usado no
+                # branch irmao "sem botao de Salvar conhecido" (ver acima)
+                # - clica 'Voltar' ANTES de propagar o erro, pra devolver
+                # a pagina pro estado de busca antes do proximo reu comecar.
+                try:
+                    driver.find_element(By.ID, "btnVoltar").click()
+                    log(f"   OK: 'Voltar' clicado depois da falha de {log_prefixo} - pagina liberada pro proximo reu.")
+                except Exception as e:
+                    log(f"   AVISO: nao consegui clicar 'Voltar' pra liberar a pagina apos falha de {log_prefixo}: "
+                        f"{_mensagem_curta(e)} - proximo reu pode herdar a tela travada.")
                 raise RuntimeError(
                     f"Cadastro de Pessoa de {log_prefixo} permaneceu aberto depois de Salvar; "
                     "nao vou considerar a parte incluida sem confirmacao."
@@ -2841,8 +2964,33 @@ def preencher_etapa4_reus(driver, dados):
     log("=" * 70)
     log(f"ETAPA 4/5 - Partes (reus) - {len(dados['cnpjs_reus'])} CNPJ(s)")
 
+    # BUG REAL confirmado ao vivo 2026-08-18 (eproc-TJMG, cliente Caique
+    # Lucas Campos De Miranda, 15 reus): cada vez que a RECUPERACAO
+    # AUTOMATICA do orquestrador reabre a etapa 3/4 (apos uma falha em
+    # qualquer reu), esta funcao era chamada de novo do ZERO e reincluia
+    # TODOS os reus desde o Reu 1 - mesmo os que ja tinham sido incluidos
+    # com sucesso nas tentativas anteriores (risco real de duplicar parte
+    # no processo de verdade, alem de desperdicar minutos reprocessando).
+    # Pedido explicito do usuario: nunca reiniciar os reus ja incluidos.
+    # Guarda o progresso (quais CNPJs desta MESMA lista ja foram incluidos
+    # sem excecao) num atributo do proprio driver - sobrevive a chamadas
+    # repetidas desta funcao NO MESMO driver/aba (exatamente o caso da
+    # retomada), mas e re-inicializado sozinho se a lista de CNPJs for de
+    # OUTRO cliente (chave = tupla dos CNPJs desta chamada).
+    chave_lista_reus = tuple(dados["cnpjs_reus"])
+    progresso = getattr(driver, "_vitorbot_reus_progresso", None)
+    if progresso and progresso[0] == chave_lista_reus:
+        cnpjs_ja_incluidos = progresso[1]
+    else:
+        cnpjs_ja_incluidos = set()
+    driver._vitorbot_reus_progresso = (chave_lista_reus, cnpjs_ja_incluidos)
+
     for idx, cnpj in enumerate(dados["cnpjs_reus"], 1):
         controle_execucao.verificar_pausa()
+        if cnpj in cnpjs_ja_incluidos:
+            log(f"Reu {idx}/{len(dados['cnpjs_reus'])}: {cnpj} ja foi incluido numa tentativa anterior desta "
+                "mesma retomada - pulando pra nao duplicar parte no processo.")
+            continue
         dados_reu = dados.get("dados_reus", {}).get(cnpj) or {}
         dados_pessoa_reu = {
             "cep": dados_reu.get("cep"),
@@ -2857,8 +3005,24 @@ def preencher_etapa4_reus(driver, dados):
                 driver, "PJ", cnpj, f"Reu {idx}/{len(dados['cnpjs_reus'])}",
                 marcar_principal_sim=False, dados_pessoa=dados_pessoa_reu,
             )
+            cnpjs_ja_incluidos.add(cnpj)
         except RuntimeError as e:
             log(f"AVISO: {e} - pulando esse CNPJ e seguindo pros proximos.")
+            # DEFESA EM PROFUNDIDADE (2026-08-18, ver BUG REAL no branch
+            # "ainda_no_cadastro" de _consultar_e_incluir_parte): qualquer
+            # falha (conhecida ou nao) pode deixar a pagina presa numa
+            # subpagina de cadastro (acao=pessoa_cadastrar), fazendo TODO
+            # reu seguinte falhar identico em cascata. Antes de passar pro
+            # proximo CNPJ, confere se ainda esta preso la e tenta 'Voltar'
+            # de novo - nunca deixa a cascata acontecer so porque a causa
+            # especifica nao clicou 'Voltar' por algum motivo novo.
+            if "acao=pessoa_cadastrar" in driver.current_url.lower():
+                try:
+                    driver.find_element(By.ID, "btnVoltar").click()
+                    log("   OK: pagina ainda presa em Cadastro de Pessoa - 'Voltar' clicado de novo antes do proximo reu.")
+                except Exception as e2:
+                    log(f"   ERRO: pagina presa em Cadastro de Pessoa e 'Voltar' tambem falhou ({_mensagem_curta(e2)}) - "
+                        "os proximos reus provavelmente vao falhar em cascata, revisar manualmente.", "ERROR")
             continue
 
     driver.find_element(By.ID, "btnProxima").click()

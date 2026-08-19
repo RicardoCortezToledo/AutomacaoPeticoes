@@ -34,6 +34,7 @@ e proposital, NAO cai no roteamento generico 'projudi'/'pjd' (que rodaria
 a logica do TJPR, incompativel), entao por enquanto cai no fluxo manual
 seguro (_resolver_sistema_nao_treinado) ate o mapeamento terminar.
 """
+import json
 import os
 import re
 import time
@@ -42,8 +43,11 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
+import configuracoes
 import eproc_peticionar
 import extrair_endereco
+import telegram_alertas
+import whatsapp_client
 import verificar_minuta
 
 XPATH_BOTAO_ACESSAR_CERTIFICADO = (
@@ -179,21 +183,43 @@ def _sugestoes_comarca_projudi_go(driver, texto, log=print, timeout=6):
     interno>" ...>NOME DA COMARCA</a></li>`. Lista vazia se nada aparecer
     ate 'timeout'.
     """
-    campo = driver.find_element(By.ID, "Comarca")
-    campo.click()
-    campo.clear()
-    # Mesma cautela ja usada em campos com autocomplete/mascara no resto
-    # do projeto - digitar devagar da tempo do JS de sugestao reagir.
-    for caractere in texto:
-        campo.send_keys(caractere)
-        time.sleep(0.05)
-    try:
-        WebDriverWait(driver, timeout).until(
-            lambda d: d.find_elements(By.CSS_SELECTOR, "#listaComarca a")
-        )
-    except Exception:
-        return []
-    return driver.find_elements(By.CSS_SELECTOR, "#listaComarca a")
+    def _sugestoes_com_data_id(d):
+        return [a for a in d.find_elements(By.CSS_SELECTOR, "#listaComarca a") if a.get_attribute("data_id1")]
+
+    # Descarta sugestoes SEM 'data_id1' - elementos transitorios de um
+    # re-render AJAX ainda incompleto (mesmo bug ja corrigido em
+    # _selecionar_autocomplete_exato_ou_unico_projudi_go pros demais
+    # campos - faltava aplicar aqui tambem). BUG REAL confirmado ao vivo
+    # 2026-08-17 (Projudi-TJGO, cliente Weder Carlos Leal Bernardo,
+    # Vicentinopolis/GO): sem esse filtro, a sugestao unica de
+    # 'Vicentinopolis' as vezes vinha sem 'data_id1' ainda populado -
+    # data_id_escolhido virava None e o clique falhava sempre (o seletor
+    # 'a[data_id1='None']' nunca bate em nada de verdade). PIOR: a
+    # unica sugestao de 'Vicentinopolis' as vezes NUNCA ganha 'data_id1'
+    # dentro de uma UNICA rodada de digitacao (nao e so um instante
+    # transitorio) - por isso reteta a digitacao INTEIRA do zero (campo
+    # limpo, texto redigitado, nova chamada AJAX) ate 3x antes de desistir,
+    # em vez de so esperar mais na mesma lista.
+    for tentativa in range(1, 4):
+        campo = driver.find_element(By.ID, "Comarca")
+        campo.click()
+        campo.clear()
+        # Mesma cautela ja usada em campos com autocomplete/mascara no
+        # resto do projeto - digitar devagar da tempo do JS de sugestao
+        # reagir.
+        for caractere in texto:
+            campo.send_keys(caractere)
+            time.sleep(0.05)
+
+        try:
+            WebDriverWait(driver, timeout).until(_sugestoes_com_data_id)
+            return _sugestoes_com_data_id(driver)
+        except Exception:
+            if tentativa < 3:
+                log(f"   AVISO: sugestao de Comarca pra '{texto}' ainda sem 'data_id1' valido "
+                    f"(tentativa {tentativa}/3) - redigitando do zero...")
+                time.sleep(0.5 * tentativa)
+    return []
 
 
 def _clicar_sugestao_por_data_id_projudi_go(driver, id_lista, data_id1, log=print, timeout=6):
@@ -234,17 +260,60 @@ def _clicar_sugestao_por_data_id_projudi_go(driver, id_lista, data_id1, log=prin
     return False
 
 
+_MAPA_COMARCAS_TJGO = None
+
+
+def _carregar_mapa_comarcas_tjgo():
+    """
+    Le mapa_comarcas_tjgo.json (municipio -> comarca responsavel, extraido
+    do Anexo I da Lei de Organizacao Judiciaria de Goias) uma unica vez por
+    execucao - varios municipios de GO nao tem comarca propria (ex.:
+    Vicentinopolis e jurisdicionado pela comarca de Pontalina, confirmado
+    ao vivo 2026-08-17) e o autocomplete de Comarca do Projudi-TJGO so
+    aceita o nome da COMARCA, nunca o do municipio satelite. {} (nunca
+    None) se o arquivo nao existir/estiver corrompido - nunca trava o
+    pipeline por causa desse catalogo auxiliar.
+    """
+    global _MAPA_COMARCAS_TJGO
+    if _MAPA_COMARCAS_TJGO is not None:
+        return _MAPA_COMARCAS_TJGO
+    caminho = os.path.join(extrair_endereco.BASE_DIR, "mapa_comarcas_tjgo.json")
+    try:
+        with open(caminho, "r", encoding="utf-8") as f:
+            bruto = json.load(f)
+    except Exception:
+        _MAPA_COMARCAS_TJGO = {}
+        return _MAPA_COMARCAS_TJGO
+    _MAPA_COMARCAS_TJGO = {
+        verificar_minuta._sem_acento(k).strip().upper(): v
+        for k, v in bruto.items()
+        if not k.startswith("_")
+    }
+    return _MAPA_COMARCAS_TJGO
+
+
+def _resolver_comarca_por_mapa(cidade_texto):
+    """Municipio (normalizado) -> nome oficial da comarca, ou None se nao estiver no mapa (ver _carregar_mapa_comarcas_tjgo)."""
+    if not cidade_texto:
+        return None
+    mapa = _carregar_mapa_comarcas_tjgo()
+    return mapa.get(verificar_minuta._sem_acento(cidade_texto).strip().upper())
+
+
 def selecionar_comarca_projudi_go(driver, cidade_texto, cep=None, log=print, timeout=6):
     """
     Resolve e seleciona a Comarca do Passo 1 (Cadastro de Processo Comum)
     a partir da cidade do cliente extraida da minuta - mesmo padrao ja
     usado no eproc/PJe (ver eproc_peticionar.preencher_etapa1 e
-    pje_peticionar.preencher_dados_iniciais): tenta a cidade primeiro; se
-    nenhuma sugestao aparecer e 'cep' for informado, resolve o MUNICIPIO
-    OFICIAL do CEP via ViaCEP (extrair_endereco.resolver_municipio_por_cep)
-    e tenta de novo com esse nome limpo - cobre o caso do endereco na
-    minuta vir com uma frase mais longa/informal que nao bate como
-    substring de nenhuma opcao.
+    pje_peticionar.preencher_dados_iniciais). Ordem de tentativas:
+    1) o nome da cidade como veio da minuta; 2) se nao achar, a COMARCA
+    oficial responsavel por essa cidade via mapa_comarcas_tjgo.json (ver
+    _resolver_comarca_por_mapa - cobre cidades sem comarca propria, ex.:
+    Vicentinopolis -> Pontalina); 3) se ainda nao achar e 'cep' for
+    informado, resolve o MUNICIPIO OFICIAL do CEP via ViaCEP
+    (extrair_endereco.resolver_municipio_por_cep) e tenta de novo (cobre
+    o caso do endereco na minuta vir com uma frase mais longa/informal
+    que nao bate como substring de nenhuma opcao).
 
     Confirmado ao vivo em 2026-08-09 (cliente Gilker Evangelista Duarte,
     Catalao/GO): o campo Comarca so mostra sugestao(oes) DEPOIS que o
@@ -260,6 +329,16 @@ def selecionar_comarca_projudi_go(driver, cidade_texto, cep=None, log=print, tim
     """
     sugestoes = _sugestoes_comarca_projudi_go(driver, cidade_texto, log=log, timeout=timeout)
 
+    comarca_mapeada = None
+    if not sugestoes:
+        comarca_mapeada = _resolver_comarca_por_mapa(cidade_texto)
+        if comarca_mapeada and verificar_minuta._sem_acento(comarca_mapeada).upper() != verificar_minuta._sem_acento(cidade_texto or "").upper():
+            log(f"AVISO: '{cidade_texto}' nao trouxe sugestao de Comarca - tentando a comarca oficial "
+                f"(Anexo I do TJGO): '{comarca_mapeada}'.")
+            sugestoes = _sugestoes_comarca_projudi_go(driver, comarca_mapeada, log=log, timeout=timeout)
+        else:
+            comarca_mapeada = None
+
     municipio_cep = None
     if not sugestoes and cep:
         municipio_cep = extrair_endereco.resolver_municipio_por_cep(cep, log=log)
@@ -273,7 +352,7 @@ def selecionar_comarca_projudi_go(driver, cidade_texto, cep=None, log=print, tim
         log(f"AVISO: nenhuma sugestao de Comarca apareceu pra '{cidade_texto}'{complemento} - preencher manualmente.")
         return False
 
-    alvo_norm = verificar_minuta._sem_acento(municipio_cep or cidade_texto).strip().upper()
+    alvo_norm = verificar_minuta._sem_acento(municipio_cep or comarca_mapeada or cidade_texto).strip().upper()
     escolhida = next(
         (s for s in sugestoes if verificar_minuta._sem_acento(s.text).strip().upper() == alvo_norm),
         None,
@@ -304,6 +383,15 @@ def selecionar_comarca_projudi_go(driver, cidade_texto, cep=None, log=print, tim
         return False
 
     log(f"OK: Comarca selecionada = '{texto_escolhido}' (Id_Comarca={driver.find_element(By.ID, 'Id_Comarca').get_attribute('value')}).")
+    # Guardado no driver pra selecionar_area_distribuicao_projudi_go usar
+    # como termo de busca (nao 'cidade_texto') - BUG REAL confirmado ao
+    # vivo 2026-08-17 (cliente Weder Carlos Leal Bernardo, Vicentinopolis/
+    # GO): quando a Comarca selecionada veio do mapa_comarcas_tjgo.json
+    # (cidade sem comarca propria, ver _resolver_comarca_por_mapa), as
+    # opcoes de Area de Distribuicao vem prefixadas com o nome da COMARCA
+    # ('Pontalina - Cível'), nunca com o da cidade original
+    # ('Vicentinópolis - Cível') - buscar pela cidade nunca bate.
+    driver._vitorbot_comarca_selecionada = texto_escolhido
     return True
 
 
@@ -1468,6 +1556,30 @@ def _tipo_arquivo_padrao_projudi_go(nome_arquivo):
     return None
 
 
+def _fechar_dialogos_soltos_projudi_go(driver, log=None):
+    """
+    Remove qualquer `.ui-widget-overlay`/`.ui-dialog` preso na tela via JS
+    (nao clica em botao - o dialog as vezes intercepta ate o proprio botao
+    'OK'/'Fechar'). Cobre o "Erro na Consulta - Usuario invalido ou sessao
+    expirada..." (MENSAGEM FALSA - ver nota historica em
+    CLASSIFICACAO_ARQUIVOS_PROJUDI_GO, confirmada so na busca de 'Tipo de
+    Arquivos') e, confirmado ao vivo 2026-08-17 (cliente Weder Carlos Leal
+    Bernardo), a MESMA mensagem falsa aparecendo tambem em outras chamadas
+    AJAX do Passo 2 (upload/'Selecionar Todos'/'Concluir') - nao e
+    exclusiva do campo de busca, entao chamar defensivamente antes de
+    QUALQUER interacao do Passo 2 evita que um dialog velho intercepte o
+    proximo clique. Nunca falha se nao houver nada pra fechar.
+    """
+    elementos = driver.find_elements(By.CSS_SELECTOR, ".ui-widget-overlay, .ui-dialog")
+    if elementos and log:
+        log("AVISO: dialog/overlay solto na tela (provavel 'sessao expirada' falso) - fechando antes de continuar.")
+    for elemento in elementos:
+        try:
+            driver.execute_script("arguments[0].remove();", elemento)
+        except Exception:
+            pass
+
+
 def selecionar_tipo_arquivo_projudi_go(driver, tipo_texto, log=print, timeout=8):
     """
     Seleciona 'tipo_texto' no campo 'Tipo de Arquivos' (id='arquivoTipo',
@@ -1477,11 +1589,7 @@ def selecionar_tipo_arquivo_projudi_go(driver, tipo_texto, log=print, timeout=8)
     falso na nota da secao) - nunca deixa um dialog velho interceptar o
     clique no campo.
     """
-    for elemento in driver.find_elements(By.CSS_SELECTOR, ".ui-widget-overlay, .ui-dialog"):
-        try:
-            driver.execute_script("arguments[0].remove();", elemento)
-        except Exception:
-            pass
+    _fechar_dialogos_soltos_projudi_go(driver)
     ok, _ = _selecionar_autocomplete_exato_ou_unico_projudi_go(
         driver, "arquivoTipo", "listaarquivoTipo", "id_ArquivoTipo", tipo_texto, log=log, timeout=timeout
     )
@@ -1503,7 +1611,22 @@ def enviar_arquivo_assinado_projudi_go(driver, caminho_p7s, log=print, timeout=2
         log(f"AVISO: '{caminho_p7s}' nao e um .p7s - nao vou tentar enviar (Projudi-TJGO so aceita .p7s).")
         return False
 
+    # Fecha qualquer dialog de "sessao expirada" falso deixado por uma
+    # interacao anterior (ver _fechar_dialogos_soltos_projudi_go) - senao
+    # ele intercepta o clique/campo desta funcao.
+    _fechar_dialogos_soltos_projudi_go(driver, log=log)
     campo = driver.find_element(By.ID, "fileupload")
+    # CAUSA RAIZ do "bug conhecido de duplicacao na LISTA DE ARQUIVOS"
+    # (documentado desde 2026-08-10, so agora resolvido - confirmado ao
+    # vivo 2026-08-17, cliente Weder Carlos Leal Bernardo): 'fileupload' e
+    # um <input type="file"> que ACUMULA os arquivos de send_keys()
+    # anteriores em vez de ser substituido - cada novo upload reenviava
+    # TODOS os .p7s ja enviados antes junto com o novo, classificados com
+    # o 'Tipo de Arquivos' selecionado NAQUELE momento (por isso o ultimo
+    # lote inteiro saia como 'Petição Inicial', tipo do ultimo arquivo).
+    # Zera o value do input via JS antes de cada envio pra garantir que
+    # 'campo.files' tenha SO o arquivo novo quando o onchange dispara.
+    driver.execute_script("arguments[0].value = '';", campo)
     campo.send_keys(caminho_p7s)
 
     try:
@@ -1515,11 +1638,22 @@ def enviar_arquivo_assinado_projudi_go(driver, caminho_p7s, log=print, timeout=2
     except Exception:
         pass
 
+    _fechar_dialogos_soltos_projudi_go(driver, log=log)
     nome_base = os.path.basename(caminho_p7s)
+    # BUG REAL confirmado ao vivo 2026-08-17 (cliente Weder Carlos Leal
+    # Bernardo): a tabela LISTA DE ARQUIVOS mostra o nome do arquivo em
+    # minusculo e SEM acento (ex.: "autorizacaodequebra...pdf"), mas o
+    # nome original ('nome_base') tem maiuscula/acento (ex.:
+    # "AutorizaçãodeQuebra...pdf") - a comparacao direta NUNCA batia,
+    # estourando os 'timeout' segundos inteiros em TODO envio (~20s
+    # perdidos por arquivo, sempre caindo no 'except: pass' abaixo).
+    # Normaliza os 2 lados (mesmo padrao ja usado no resto do projeto)
+    # antes de comparar.
+    alvo_confirmacao = verificar_minuta._sem_acento(nome_base.split(".p7s")[0][:20]).upper()
     try:
         WebDriverWait(driver, timeout).until(
             lambda d: any(
-                nome_base.split(".p7s")[0][:20] in (linha.text or "")
+                alvo_confirmacao in verificar_minuta._sem_acento(linha.text or "").upper()
                 for linha in d.find_elements(By.CSS_SELECTOR, "#LISTA_ARQUIVOS tr, table tr")
             )
         )
@@ -1577,6 +1711,224 @@ def enviar_e_classificar_documentos_projudi_go(driver, pasta_cliente, log=print)
     return tudo_ok
 
 
+def concluir_upload_projudi_go(driver, log=print, timeout=10):
+    """
+    Fecha o Passo 2 (Insercao de Arquivos): marca o checkbox 'Selecionar
+    Todos' (`<input type="checkbox" id="chkSelTodos">`, mesmo padrao das
+    demais listas com selecao em massa do Projudi-TJGO) e clica 'Concluir'
+    (`<input type="submit" name="imgConcluir">`) - mapeado ao vivo
+    2026-08-17 (cliente Weder Carlos Leal Bernardo). Confere is_selected()
+    apos o clique no checkbox antes de seguir pro Concluir, mesmo padrao
+    de conferencia ja usado no resto do arquivo (nao confia que "clicou
+    sem excecao" prova que marcou de verdade).
+    """
+    _fechar_dialogos_soltos_projudi_go(driver, log=log)
+    try:
+        checkbox = WebDriverWait(driver, timeout).until(
+            EC.presence_of_element_located((By.ID, "chkSelTodos"))
+        )
+    except Exception as e:
+        log(f"AVISO: checkbox 'Selecionar Todos' (chkSelTodos) nao encontrado: {eproc_peticionar._mensagem_curta(e)}")
+        return False
+
+    if not checkbox.is_selected():
+        try:
+            checkbox.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", checkbox)
+        time.sleep(0.5)
+        checkbox = driver.find_element(By.ID, "chkSelTodos")
+
+    if not checkbox.is_selected():
+        log("AVISO: cliquei em 'Selecionar Todos' (chkSelTodos) mas ele nao ficou marcado - parando.")
+        return False
+    log("OK: 'Selecionar Todos' marcado.")
+
+    _fechar_dialogos_soltos_projudi_go(driver, log=log)
+    try:
+        botao_concluir = driver.find_element(By.CSS_SELECTOR, "input[name='imgConcluir']")
+    except Exception as e:
+        log(f"AVISO: botao 'Concluir' (imgConcluir) nao encontrado: {eproc_peticionar._mensagem_curta(e)}")
+        return False
+
+    try:
+        botao_concluir.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", botao_concluir)
+    log("OK: 'Concluir' (Passo 2) clicado.")
+
+    try:
+        WebDriverWait(driver, timeout).until(EC.staleness_of(botao_concluir))
+    except Exception:
+        log("AVISO: cliquei em 'Concluir' mas a tela do Passo 2 nao saiu do ar a tempo - revisar manualmente.")
+        return False
+
+    return True
+
+
+def confirmar_dados_projudi_go(driver, log=print, timeout=10):
+    """
+    Passo 3 (Confirmacao de Dados) - mapeado ao vivo 2026-08-17 (cliente
+    Weder Carlos Leal Bernardo): marca 'Segredo de Justica'
+    (`<input type="checkbox" id="SegredoJustica">` - decisao do
+    escritorio pra estes casos, sempre sigiloso), depois clica 'Confirmar'
+    (`<input type="submit" id="imgInserir">`).
+
+    NAO marca 'Deseja aderir ao Juizo 100% Digital?' (`id="digital100"` -
+    mesmo id do checkbox de _desmarcar_juizo_100_digital_projudi_go, que
+    fica no Cadastro de Parte). BUG REAL confirmado ao vivo em 2026-08-18
+    (cliente Gilker Evangelista Duarte): marcar aqui tambem trava o
+    'Confirmar' com "Para processos 100% Digitais o Email/Telefone dos
+    Polos ATIVOS devem estar preenchidos" - dados que normalmente nao
+    temos da minuta (mesmo motivo documentado em
+    _desmarcar_juizo_100_digital_projudi_go). Ate 2026-08-17 este passo
+    marcava o checkbox (funcionou por acaso pro Weder, que aparentemente
+    tinha esses dados); usuario pediu pra nunca mais marcar, mesmo padrao
+    do Cadastro de Parte.
+
+    Confere is_selected() apos cada checkbox antes de seguir, mesmo
+    padrao de conferencia ja usado no resto do arquivo.
+    """
+    _fechar_dialogos_soltos_projudi_go(driver, log=log)
+    _desmarcar_juizo_100_digital_projudi_go(driver, log=log)
+
+    for id_checkbox, rotulo in (("SegredoJustica", "Segredo de Justiça"),):
+        try:
+            checkbox = WebDriverWait(driver, timeout).until(
+                EC.presence_of_element_located((By.ID, id_checkbox))
+            )
+        except Exception as e:
+            log(f"AVISO: checkbox '{rotulo}' ({id_checkbox}) nao encontrado: {eproc_peticionar._mensagem_curta(e)}")
+            return False
+
+        if not checkbox.is_selected():
+            try:
+                checkbox.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", checkbox)
+            time.sleep(0.5)
+            checkbox = driver.find_element(By.ID, id_checkbox)
+
+        if not checkbox.is_selected():
+            log(f"AVISO: cliquei em '{rotulo}' ({id_checkbox}) mas ele nao ficou marcado - parando.")
+            return False
+        log(f"OK: '{rotulo}' marcado.")
+
+    try:
+        botao_confirmar = driver.find_element(By.ID, "imgInserir")
+    except Exception as e:
+        log(f"AVISO: botao 'Confirmar' (imgInserir) nao encontrado: {eproc_peticionar._mensagem_curta(e)}")
+        return False
+
+    try:
+        botao_confirmar.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", botao_confirmar)
+    log("OK: 'Confirmar' (Passo 3) clicado.")
+
+    try:
+        WebDriverWait(driver, timeout).until(EC.staleness_of(botao_confirmar))
+    except Exception:
+        log("AVISO: cliquei em 'Confirmar' mas a tela do Passo 3 nao saiu do ar a tempo - revisar manualmente.")
+        return False
+
+    return True
+
+
+_RE_NUMERO_PROCESSO_PROJUDI_GO = re.compile(
+    r"N[uú]mero\s+Processo\s*\n?\s*(\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4})", re.IGNORECASE
+)
+_RE_JUIZO_PROJUDI_GO = re.compile(r"Ju[ií]zo\s*\n?\s*(.+)", re.IGNORECASE)
+
+
+def _extrair_confirmacao_protocolo_projudi_go(texto):
+    """
+    Extrai {'numero_processo', 'orgao'} da tela 'Processo cadastrado com
+    sucesso' que aparece depois de clicar 'Confirmar' no Passo 3 (ver
+    confirmar_dados_projudi_go) - mapeado ao vivo 2026-08-17 (cliente
+    Weder Carlos Leal Bernardo, processo 5770988-84.2026.8.09.0129,
+    Juízo 'Pontalina - Vara Cível'). Retorna None se nem o numero do
+    processo aparecer (nunca inventa - mesmo padrao de
+    pje_peticionar._extrair_confirmacao_protocolo_pje).
+    """
+    m = _RE_NUMERO_PROCESSO_PROJUDI_GO.search(texto)
+    if not m:
+        return None
+    m_juizo = _RE_JUIZO_PROJUDI_GO.search(texto)
+    orgao = re.sub(r"\s+", " ", m_juizo.group(1)).strip() if m_juizo else None
+    return {"numero_processo": m.group(1), "orgao": orgao}
+
+
+def aguardar_confirmacao_protocolo_projudi_go(driver, log=print, timeout=20):
+    """
+    Espera a tela 'Processo cadastrado com sucesso' aparecer depois do
+    'Confirmar' do Passo 3 e extrai numero/juizo (ver
+    _extrair_confirmacao_protocolo_projudi_go). IDEMPOTENTE: se a tela
+    atual JA mostrar a confirmacao (retomada depois de um protocolo que
+    ja tinha acontecido), extrai e retorna sem esperar de novo. Retorna
+    None (nunca levanta excecao) se a confirmacao nao aparecer a tempo -
+    quem chama decide o que fazer (nunca finge sucesso).
+    """
+    try:
+        WebDriverWait(driver, timeout).until(
+            lambda d: _extrair_confirmacao_protocolo_projudi_go(d.find_element(By.TAG_NAME, "body").text or "")
+        )
+    except Exception:
+        log("AVISO: nao vi a tela 'Processo cadastrado com sucesso' a tempo - revisar manualmente.")
+        return None
+    texto_atual = driver.find_element(By.TAG_NAME, "body").text or ""
+    confirmacao = _extrair_confirmacao_protocolo_projudi_go(texto_atual)
+    log(f"OK: PROCESSO CADASTRADO. Numero: {confirmacao['numero_processo']}. Juizo: {confirmacao['orgao']}.")
+    return confirmacao
+
+
+def notificar_protocolo_via_whatsapp(driver, dados, numero_processo, orgao, log=print):
+    """
+    Mesmo papel de pje_peticionar.notificar_protocolo_via_whatsapp/
+    eproc_peticionar.notificar_protocolo_via_whatsapp pro Projudi-TJGO:
+    manda a notificacao de "Processo distribuído" pro contato configurado
+    em configuracoes.carregar_configuracoes()["whatsapp_numero"]. Mesma
+    cadeia de seguranca dos outros: mensagem sempre logada primeiro, ate
+    3 tentativas de WhatsApp, fallback pro Telegram se todas falharem,
+    NUNCA levanta excecao pra fora (o protocolo real ja aconteceu antes
+    desta chamada) - regra explicita do usuario: o Zap final NUNCA pode
+    falhar em silencio, pra QUALQUER TJ.
+
+    Retorna whatsapp_ok (bool).
+    """
+    nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
+    cpf_digitos = re.sub(r"\D", "", dados.get("cpf_autor") or "")
+
+    linhas_mensagem = ["Processo distribuído", nome_cliente, f"Processo número: {numero_processo}"]
+    if orgao:
+        linhas_mensagem.append(orgao)
+    linhas_mensagem.append(f"Cpf {cpf_digitos}, Valor da causa: R$ {dados['valor_causa']}")
+    mensagem = "\n".join(linhas_mensagem)
+
+    log("=" * 70)
+    log("MENSAGEM A SER ENVIADA (Projudi-TJGO - Processo distribuído):")
+    log(mensagem)
+    log("=" * 70)
+
+    numero_destino = configuracoes.carregar_configuracoes()["whatsapp_numero"]
+    log(f"Enviando notificacao via WhatsApp para {numero_destino} (ate 3 tentativas)...")
+    whatsapp_ok = whatsapp_client.enviar_whatsapp_com_retentativas(
+        numero_destino, mensagem, log_fn=log, tentativas=3
+    )
+
+    if whatsapp_ok:
+        log("  OK: notificacao de WhatsApp enviada.")
+    else:
+        log("  AVISO: as 3 tentativas de WhatsApp falharam - acionando fallback pelo Telegram.", "ERROR")
+        telegram_ok = telegram_alertas.enviar_alerta(mensagem, log=log, ignorar_toggle=True)
+        if telegram_ok:
+            log(f"  AVISO PARA O USUARIO: WhatsApp falhou pra '{nome_cliente}' - notificacao enviada pelo TELEGRAM como fallback.", "ERROR")
+        else:
+            log(f"  ERRO CRITICO: WhatsApp E Telegram falharam pra '{nome_cliente}' - mensagem acima precisa ser encaminhada MANUALMENTE.", "ERROR")
+
+    return whatsapp_ok
+
+
 def processar_cliente_projudi_go(driver, dados, log=print):
     """
     Fluxo ponta a ponta do Projudi-TJGO, ligado ao orquestrador em
@@ -1584,29 +1936,43 @@ def processar_cliente_projudi_go(driver, dados, log=print):
     'projudi-tjgo'): login por certificado -> Cadastro de Processo Comum
     Passo 1 completo (Tipo do Processo/Comarca/Area de Distribuicao/
     Classe/Assunto/Valor/Polo Ativo/Polo Passivo) -> Avancar pro Passo 2
-    -> assinatura externa (.p7s) -> upload+classificacao dos documentos.
+    -> assinatura externa (.p7s) -> upload+classificacao dos documentos ->
+    'Selecionar Todos' + 'Concluir' (ver concluir_upload_projudi_go) ->
+    Passo 3 Confirmacao de Dados: Segredo de Justica + Juizo 100% Digital
+    + 'Confirmar' (ver confirmar_dados_projudi_go) -> aguarda a tela
+    'Processo cadastrado com sucesso' e extrai numero/juizo (ver
+    aguardar_confirmacao_protocolo_projudi_go).
 
-    AINDA NAO VAI ALEM DISSO: Substituto Processual/Outras Partes,
-    qualquer Passo 3+ (dados adicionais/revisao) e o proprio 'Protocolar'
-    continuam manuais - nunca chamados por esta funcao. Quem chama (ver
-    orquestrador_eproc.py) NUNCA marca o cliente como concluido so por
-    essa funcao retornar True - so cria PROTOCOLADO.txt/manda WhatsApp
-    quando o protocolo de verdade acontecer, o que ainda nao esta
-    automatizado aqui.
+    CONFIRMADO AO VIVO 2026-08-17 (cliente Weder Carlos Leal Bernardo,
+    processo 5770988-84.2026.8.09.0129): diferente do que se pensava
+    antes, o 'Confirmar' do Passo 3 JA PROTOCOLA/DISTRIBUI o processo de
+    verdade - nao existe um botao 'Protocolar' separado depois, como no
+    PJe/e-SAJ. Por isso esta funcao AGORA E IRREVERSIVEL (distribui o
+    processo de verdade) e retorna o dict de confirmacao
+    {'numero_processo', 'orgao'} em vez de True - quem chama (ver
+    orquestrador_eproc.py, branch 'projudi-tjgo') usa esse dict pra mandar
+    o WhatsApp e criar PROTOCOLADO.txt (mesmo padrao do PJe -
+    notificar_protocolo_via_whatsapp/_concluir_projudigo_com_sucesso),
+    avancando sozinho pro proximo cliente sem bloquear com MessageBox.
 
-    AVISO CONHECIDO (2026-08-10, cliente Gilker Evangelista Duarte): o
-    upload do Passo 2 tem um bug real ainda nao resolvido no proprio
-    Projudi-TJGO - trocar o 'Tipo de Arquivos' antes de cada envio parece
-    fazer a tabela 'LISTA DE ARQUIVOS' RE-INSERIR duplicado todo arquivo
-    ja enviado antes, com o tipo mais recente (confirmado ao vivo: 7
-    documentos viraram 28 linhas na tabela). Ainda NAO HA CORRECAO - essa
-    funcao roda o fluxo mesmo assim (documentado, nao escondido) pra
-    observar o comportamento; SEMPRE revisar a 'LISTA DE ARQUIVOS' na tela
-    manualmente antes de continuar/protocolar.
+    AINDA NAO VAI ALEM DISSO: Substituto Processual/Outras Partes (se
+    precisar antes do Passo 3) continua manual - nunca chamado por esta
+    funcao (ainda nao mapeado ao vivo).
+
+    CORRIGIDO (era "AVISO CONHECIDO" desde 2026-08-10, cliente Gilker
+    Evangelista Duarte, resolvido ao vivo 2026-08-17, cliente Weder Carlos
+    Leal Bernardo): o upload do Passo 2 duplicava a tabela 'LISTA DE
+    ARQUIVOS' (7 documentos viravam 28 linhas) porque o <input
+    id="fileupload"> acumulava os arquivos de envios anteriores em vez de
+    ser substituido a cada send_keys() - causa raiz e fix em
+    enviar_arquivo_assinado_projudi_go (zera o value do input via JS antes
+    de cada envio). Mesmo assim, SEMPRE revisar a 'LISTA DE ARQUIVOS' na
+    tela manualmente antes de continuar/protocolar (defesa em profundidade
+    - nunca confiar cegamente num upload silencioso).
 
     Levanta RuntimeError com mensagem clara no primeiro passo que falhar -
     nunca segue com o formulario num estado incerto (mesmo padrao do
-    resto do projeto). Retorna True se chegou ate o fim do upload.
+    resto do projeto). Retorna o dict de confirmacao do protocolo real.
     """
     clicar_certificado_digital(driver, log=log)
     aguardar_login_advogado(driver, log=log)
@@ -1617,7 +1983,13 @@ def processar_cliente_projudi_go(driver, dados, log=print):
     if not preencher_tipo_processo_e_comarca(driver, dados["cidade"], cep=dados.get("cep_autor"), log=log):
         raise RuntimeError("PAROU: Passo 1 - Tipo do Processo/Comarca nao preenchidos.")
 
-    if not selecionar_area_distribuicao_projudi_go(driver, dados["cidade"], competencia="Cível", log=log):
+    # Usa a Comarca REALMENTE selecionada (driver._vitorbot_comarca_selecionada,
+    # ver selecionar_comarca_projudi_go) - nunca dados["cidade"] direto: quando a
+    # cidade nao tem comarca propria (ex.: Vicentinopolis -> Pontalina, via
+    # mapa_comarcas_tjgo.json), as opcoes de Area de Distribuicao vem
+    # prefixadas com o nome da COMARCA, nao o da cidade original.
+    comarca_selecionada = getattr(driver, "_vitorbot_comarca_selecionada", None) or dados["cidade"]
+    if not selecionar_area_distribuicao_projudi_go(driver, comarca_selecionada, competencia="Cível", log=log):
         raise RuntimeError("PAROU: Passo 1 - Area de Distribuicao nao selecionada.")
 
     if not selecionar_classe_projudi_go(driver, log=log):
@@ -1660,14 +2032,28 @@ def processar_cliente_projudi_go(driver, dados, log=print):
     )
     garantir_documentos_assinados_projudi_go(driver, pasta_cliente, nomes_pdf, log=log)
 
-    log("AVISO: upload do Passo 2 tem bug conhecido de duplicacao na 'LISTA DE ARQUIVOS' "
-        "(ver docstring de processar_cliente_projudi_go) - revisar a tela manualmente depois.")
     if not enviar_e_classificar_documentos_projudi_go(driver, pasta_cliente, log=log):
         raise RuntimeError("PAROU: upload/classificacao dos documentos nao concluido - revisar manualmente.")
 
-    log("OK: Projudi-TJGO avancou ate o fim do upload de documentos (Passo 2). "
-        "Passo 3+/Protocolar continuam manuais.")
-    return True
+    if not concluir_upload_projudi_go(driver, log=log):
+        raise RuntimeError("PAROU: nao consegui marcar 'Selecionar Todos'/clicar 'Concluir' no Passo 2.")
+
+    if not confirmar_dados_projudi_go(driver, log=log):
+        raise RuntimeError("PAROU: Passo 3 (Confirmacao de Dados) nao concluido - revisar manualmente.")
+
+    # CONFIRMADO AO VIVO 2026-08-17 (cliente Weder Carlos Leal Bernardo,
+    # processo 5770988-84.2026.8.09.0129): o 'Confirmar' do Passo 3 JA
+    # DISTRIBUI o processo de verdade - nao existe um 'Protocolar'
+    # separado no Projudi-TJGO como no PJe/e-SAJ. Se a tela de sucesso
+    # nao aparecer, NAO finge que protocolou - deixa pra revisao manual.
+    confirmacao = aguardar_confirmacao_protocolo_projudi_go(driver, log=log)
+    if not confirmacao:
+        raise RuntimeError(
+            "PAROU: cliquei em 'Confirmar' (Passo 3) mas nao vi a tela 'Processo cadastrado com sucesso' - "
+            "revisar manualmente (processo pode ou nao ter sido distribuido)."
+        )
+
+    return confirmacao
 
 
 def _avancar_para_passo2_projudi_go(driver, log=print, timeout=15):

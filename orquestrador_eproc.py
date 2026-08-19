@@ -1232,6 +1232,54 @@ def _concluir_pje_com_sucesso(driver, dados, nome_cliente, dados_protocolo, log,
     return True, detalhe, True
 
 
+def _concluir_projudigo_com_sucesso(driver, dados, nome_cliente, dados_protocolo, log, ao_concluir_cliente=None):
+    """
+    Manda o WhatsApp de "Processo distribuído" e cria PROTOCOLADO.txt
+    depois que projudi_go_peticionar.processar_cliente_projudi_go ja
+    confirmou o protocolo de verdade (tela 'Processo cadastrado com
+    sucesso' apos o 'Confirmar' do Passo 3 - CONFIRMADO AO VIVO 2026-08-17
+    que esse clique JA distribui o processo, sem 'Protocolar' separado).
+    Mesmo papel/mesma cadeia de seguranca de _concluir_pje_com_sucesso -
+    o protocolo em si JA ACONTECEU quando esta funcao e chamada, entao
+    mesmo se a notificacao falhar, retorna sucesso=True mas concluido=
+    False (bloqueia com MessageBox pra nunca esconder que o protocolo
+    real ja aconteceu, mesmo com a notificacao falha).
+    """
+    numero_processo = dados_protocolo["numero_processo"]
+    orgao = dados_protocolo["orgao"]
+
+    whatsapp_ok = projudi_go_peticionar.notificar_protocolo_via_whatsapp(
+        driver, dados, numero_processo, orgao, log=log
+    )
+
+    caminho_protocolado = os.path.join(dados["pasta_cliente"], eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO)
+    with open(caminho_protocolado, "w", encoding="utf-8") as f:
+        f.write(
+            f"Processado em {time.strftime('%Y-%m-%d %H:%M:%S')} - TJ{dados['uf']} - protocolado (Projudi-TJGO)\n"
+            f"Processo: {numero_processo}\nJuizo: {orgao}\n"
+        )
+    log(f"  OK: '{eproc_peticionar.NOME_ARQUIVO_PROTOCOLADO}' criado para '{nome_cliente}'.")
+
+    if not whatsapp_ok:
+        log(
+            f"  ERRO: processo de '{nome_cliente}' foi protocolado (Projudi-TJGO, numero {numero_processo}) e "
+            "PROTOCOLADO.txt foi criado, mas o WhatsApp nao confirmou envio; a linha NAO sera pintada de "
+            "verde automaticamente.",
+            "ERROR",
+        )
+        return True, f"protocolado ({numero_processo}), mas notificacao de WhatsApp nao confirmada", False
+
+    if not os.path.exists(caminho_protocolado):
+        log("  ERRO: PROTOCOLADO.txt nao foi confirmado no disco; linha NAO sera pintada de verde.", "ERROR")
+        return True, f"protocolado ({numero_processo}), mas PROTOCOLADO.txt nao confirmado no disco", False
+
+    detalhe = f"protocolo confirmado ({numero_processo}, {orgao}), WhatsApp enviado e PROTOCOLADO.txt criado"
+    log(f"  OK: '{nome_cliente}' protocolado (Projudi-TJGO), WhatsApp e PROTOCOLADO.txt confirmados.")
+    if ao_concluir_cliente:
+        ao_concluir_cliente(nome_cliente)
+    return True, detalhe, True
+
+
 def _bloquear_ate_decisao(
     pergunta, nome_cliente, sistema, log, perguntar_fallback,
     ao_concluir_cliente=None, ao_retomar=None,
@@ -1452,7 +1500,7 @@ def _tentar_retomar_tela_atual(driver, entrada, log, ao_concluir_cliente=None):
         dados = entrada["dados"]
         nome_cliente = eproc_peticionar._nome_cliente_da_pasta(dados["pasta_cliente"])
         try:
-            projudi_peticionar.entrar_por_certificado_e_aguardar(driver, log)
+            projudi_peticionar.entrar_no_projudi(driver, dados.get("uf"), log)
             projudi_peticionar.preencher_ate_final_da_etapa_4(driver, dados, log)
             projudi_peticionar.continuar_ate_protocolo(driver, dados, log)
             _concluir_projudi_com_sucesso(driver, dados, entrada, nome_cliente, log, ao_concluir_cliente)
@@ -1670,7 +1718,7 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
 
         if (entrada.get("sistema") or "").strip().lower() in ("projudi", "pjd"):
             try:
-                projudi_peticionar.entrar_por_certificado_e_aguardar(driver, log)
+                projudi_peticionar.entrar_no_projudi(driver, dados.get("uf"), log)
                 projudi_peticionar.preencher_ate_final_da_etapa_4(driver, dados, log)
                 projudi_peticionar.continuar_ate_protocolo(driver, dados, log)
                 sucesso_projudi = True
@@ -1703,30 +1751,37 @@ def abrir_outros_tribunais(fila_outros, driver_holder, log, perguntar_fallback, 
             continue
 
         if (entrada.get("sistema") or "").strip().lower() == "projudi-tjgo":
-            # Ligado ao orquestrador em 2026-08-10 (cliente Gilker
-            # Evangelista Duarte) - AINDA NAO protocola sozinho (ver
-            # projudi_go_peticionar.processar_cliente_projudi_go): so
-            # preenche o Passo 1 inteiro e sobe/classifica os documentos
-            # assinados do Passo 2. Por isso, diferente do bloco
-            # "projudi"/"pjd" (TJPR) acima, NUNCA chama
-            # _concluir_projudi_com_sucesso aqui (nenhum PROTOCOLADO.txt/
-            # WhatsApp) mesmo quando a funcao retorna True - sempre bloqueia
-            # pra revisao manual antes de protocolar de verdade.
+            # CONFIRMADO AO VIVO 2026-08-17 (cliente Weder Carlos Leal
+            # Bernardo, processo 5770988-84.2026.8.09.0129): o 'Confirmar'
+            # do Passo 3 do Projudi-TJGO JA DISTRIBUI o processo de
+            # verdade - nao existe um 'Protocolar' separado depois, como
+            # no PJe/e-SAJ (ver projudi_go_peticionar.
+            # processar_cliente_projudi_go). A partir de agora protocola
+            # sozinho: em sucesso, manda WhatsApp + cria PROTOCOLADO.txt
+            # (_concluir_projudigo_com_sucesso) e avanca sem bloquear com
+            # MessageBox, mesmo padrao ja usado pelo PJe/e-SAJ. So
+            # bloqueia (revisao manual) se alguma etapa falhar antes do
+            # protocolo, ou se a notificacao/PROTOCOLADO.txt falharem
+            # DEPOIS do protocolo real - nunca finge sucesso.
+            concluido = False
             try:
-                projudi_go_peticionar.processar_cliente_projudi_go(driver, dados, log)
-                detalhe_projudi_go = (
-                    "Passo 1 preenchido e documentos enviados/classificados - "
-                    "revisar a 'LISTA DE ARQUIVOS' (bug conhecido de duplicacao, ver "
-                    "projudi_go_peticionar.processar_cliente_projudi_go) e protocolar manualmente."
+                confirmacao = projudi_go_peticionar.processar_cliente_projudi_go(driver, dados, log)
+                _sucesso, detalhe_projudi_go, concluido = _concluir_projudigo_com_sucesso(
+                    driver, dados, nome_cliente, confirmacao, log, ao_concluir_cliente
                 )
             except Exception as exc:
                 detalhe_projudi_go = eproc_peticionar._mensagem_curta(exc)
                 _registrar_traceback_completo(f"Projudi-TJGO para '{nome_cliente}'")
                 log(f"  AVISO: traceback completo desta falha gravado em '{ARQUIVO_ERROS_DETALHADOS}'.")
 
+            if concluido:
+                log(f"  OK: '{nome_cliente}' protocolado (Projudi-TJGO), WhatsApp e PROTOCOLADO.txt "
+                    "confirmados - avançando automaticamente (sem perguntar).")
+                _fechar_aba_atual_com_seguranca(driver, log)
+                continue
+
             pergunta_projudi_go = (
-                f"Projudi-TJGO (fluxo em construcao, nao protocola sozinho ainda) - '{nome_cliente}': "
-                f"{detalhe_projudi_go}"
+                f"Projudi-TJGO - '{nome_cliente}': {detalhe_projudi_go}"
                 "\n\nRevise a aba aberta. Somente 'Próximo Cliente' autoriza abrir o seguinte."
             )
             if not _bloquear_ate_decisao(
